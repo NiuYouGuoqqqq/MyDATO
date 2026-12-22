@@ -1,0 +1,6 @@
+revenue:
+  description: 已支付订单金额之和
+  expression: SUM(amount)
+  table: orders
+  time_field: paid_at
+  filter: "status = 'paid'"

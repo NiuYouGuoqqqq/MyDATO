@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>DataAgent · 数据分析工作台</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="logo.svg">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<aside>
+  <div class="brand"><img src="logo.svg" alt="">DataAgent</div>
+  <button id="new" data-icon="plus">新建对话</button>
+  <label class="search" data-icon="search"><input id="filter" type="search" placeholder="搜索对话" aria-label="搜索对话"></label>
+  <nav></nav>
+  <button id="settings" data-icon="gear">连接设置</button>
+</aside>
+<button id="shade" aria-label="收起侧栏"></button>
+<main>
+<header>
+  <button id="menu" title="切换侧栏" data-icon="panel"></button>
+  <strong id="title"></strong>
+  <span id="badge">示例</span>
+  <button id="export" data-icon="download">导出报告</button>
+</header>
+<section id="scroll"><div id="feed" class="wrap"></div></section>
+<footer class="wrap">
+  <div id="suggestions"></div>
+  <form id="composer">
+    <textarea rows="1" maxlength="4000" placeholder="输入你的数据问题，Enter 发送，Shift + Enter 换行" aria-label="数据问题" required></textarea>
+    <div class="row">
+      <button type="button" id="connection" data-icon="database">MySQL</button>
+      <button id="send" title="发送问题" data-icon="send"></button>
+    </div>
+  </form>
+  <small>AI 生成的分析可能存在偏差，请结合查询证据核实</small>
+</footer>
+</main>
+<dialog>
+<form id="auth">
+  <h2>连接 DataAgent</h2>
+  <p>请输入服务启动时显示的临时令牌，或已配置的 DATA_AGENT_API_TOKEN。令牌仅保存在当前页面内存中。</p>
+  <label>访问令牌<input type="password" autocomplete="off" required id="token" placeholder="粘贴访问令牌"></label>
+  <p id="hint" role="alert"></p>
+  <div class="row"><button type="button" id="cancel">取消</button><button class="primary" id="save">保存</button></div>
+</form>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>

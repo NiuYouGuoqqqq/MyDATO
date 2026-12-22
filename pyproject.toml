@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "data-agent"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn>=0.27",
+  "pydantic-settings>=2",
+  "PyYAML>=6",
+  "sqlglot>=25",
+  "pymysql[rsa]>=1.1",
+  "openai>=1.40",
+  "langgraph>=1.0,<2",
+  "langgraph-checkpoint-sqlite>=3.2,<4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+data_agent = ["api/web/*", "catalog/*.yaml", "skills/data-analysis/SKILL.md"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

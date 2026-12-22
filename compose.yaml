@@ -1,0 +1,170 @@
+# Run from the project root: docker compose up -d --wait
+# Only credentials and the host port come from .env. No external SQL files.
+name: dataagent-demo
+services:
+  mysql:
+    image: mysql:8.0
+    ports:
+      - "127.0.0.1:${DATA_AGENT_DB_PORT:-3308}:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DEMO_MYSQL_ROOT_PASSWORD:?Set DEMO_MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_ROOT_HOST: localhost
+      READER_PASSWORD: ${DATA_AGENT_DB_PASSWORD:?Set DATA_AGENT_DB_PASSWORD in .env}
+      MEMORY_PASSWORD: ${DATA_AGENT_MEMORY_PASSWORD:?Set DATA_AGENT_MEMORY_PASSWORD in .env}
+      TZ: Asia/Shanghai
+    volumes:
+      - mysql_data:/var/lib/mysql
+    # The official entrypoint disables TCP during initial setup.
+    # Wait for the final server before applying SQL to fresh or existing volumes.
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        set -eu
+        rm -f /tmp/dataagent-ready
+        (
+          export MYSQL_PWD="$$MYSQL_ROOT_PASSWORD"
+          until mysqladmin --protocol=tcp -h 127.0.0.1 ping --silent >/dev/null 2>&1; do
+            sleep 1
+          done
+          # Quote password literals under NO_BACKSLASH_ESCAPES.
+          reader=$$(printf '%s' "$$READER_PASSWORD" | sed "s/'/''/g")
+          writer=$$(printf '%s' "$$MEMORY_PASSWORD" | sed "s/'/''/g")
+          mysql --protocol=socket -uroot --default-character-set=utf8mb4 <<SQL
+        SET NAMES utf8mb4;
+        CREATE DATABASE IF NOT EXISTS dataagent_demo CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+        USE dataagent_demo;
+
+        CREATE TABLE IF NOT EXISTS customers (
+          id INT PRIMARY KEY,
+          name VARCHAR(40) NOT NULL COMMENT '虚构客户名称',
+          region VARCHAR(16) NOT NULL COMMENT '客户所在区域'
+        ) COMMENT='客户资料';
+
+        CREATE TABLE IF NOT EXISTS products (
+          id INT PRIMARY KEY,
+          name VARCHAR(60) NOT NULL COMMENT '商品名称',
+          category VARCHAR(20) NOT NULL COMMENT '商品分类',
+          price DECIMAL(12,2) NOT NULL COMMENT '标价（元）'
+        ) COMMENT='商品目录';
+
+        CREATE TABLE IF NOT EXISTS orders (
+          id INT PRIMARY KEY,
+          customer_id INT NOT NULL,
+          product_id INT NOT NULL,
+          region VARCHAR(16) NOT NULL COMMENT '下单时区域',
+          category VARCHAR(20) NOT NULL COMMENT '下单时商品分类',
+          quantity INT NOT NULL COMMENT '购买件数',
+          amount DECIMAL(12,2) NOT NULL COMMENT '订单总额（元），营收只计 paid',
+          status ENUM('paid','pending','cancelled') NOT NULL COMMENT 'paid 已支付，pending 待支付，cancelled 已取消',
+          created_at DATETIME NOT NULL COMMENT '下单时间',
+          paid_at DATETIME NULL COMMENT '支付时间，未支付为 NULL',
+          FOREIGN KEY (customer_id) REFERENCES customers(id),
+          FOREIGN KEY (product_id) REFERENCES products(id),
+          INDEX idx_status_paid (status, paid_at),
+          CHECK (quantity > 0 AND amount >= 0),
+          CHECK ((status = 'paid') = (paid_at IS NOT NULL))
+        ) COMMENT='订单，每单一种商品，时间为北京时间';
+
+        -- MySQL 8.0. The business reader has no privileges in this schema.
+        CREATE DATABASE IF NOT EXISTS dataagent_memory
+          CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
+        USE dataagent_memory;
+
+        CREATE TABLE IF NOT EXISTS agent_threads (
+          scope_id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '用户、模型和数据源配置的摘要',
+          thread_id VARCHAR(255) NOT NULL COMMENT '会话标识，区分大小写',
+          title VARCHAR(100) NOT NULL COMMENT '首个成功问题的前100字符',
+          checkpoint_id CHAR(36) CHARACTER SET ascii NOT NULL,
+          history JSON NOT NULL COMMENT '近期完整问答，默认最多6轮',
+          summary TEXT NOT NULL COMMENT '已移出上下文的早期问答摘要',
+          tasks JSON NOT NULL COMMENT '最近完成轮次的计划状态',
+          graph_state JSON NOT NULL COMMENT '恢复外层 LangGraph 所需的其余通道和版本',
+          metadata JSON NOT NULL,
+          created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+          updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+          PRIMARY KEY (scope_id, thread_id),
+          INDEX ix_recent_threads (scope_id, updated_at DESC),
+          CHECK (JSON_TYPE(history) = 'ARRAY' AND JSON_TYPE(tasks) = 'ARRAY')
+        ) ENGINE=InnoDB COMMENT='每个会话仅保留最新成功检查点';
+
+        CREATE TABLE IF NOT EXISTS agent_memories (
+          scope_id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+          kind ENUM('prefs','cases') NOT NULL COMMENT '用户偏好或分析案例',
+          memory_key VARCHAR(80) NOT NULL COMMENT 'pref:偏好名 或 case:案例摘要',
+          payload JSON NOT NULL COMMENT '偏好内容或主题、工具步骤、分析方法与参数化SQL模板',
+          created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+          updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+          PRIMARY KEY (scope_id, kind, memory_key),
+          INDEX ix_recent_memories (scope_id, kind, updated_at DESC),
+          CHECK (JSON_TYPE(payload) = 'OBJECT')
+        ) ENGINE=InnoDB COMMENT='同一作用域跨会话共享的 LangGraph Store';
+
+        -- Preserve existing passwords on subsequent boots.
+        SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
+        CREATE USER IF NOT EXISTS 'data_agent'@'%' IDENTIFIED BY '$$reader';
+        CREATE USER IF NOT EXISTS 'dataagent_memory_app'@'%' IDENTIFIED BY '$$writer';
+        GRANT SELECT, INSERT, UPDATE, DELETE ON dataagent_memory.agent_threads TO 'dataagent_memory_app'@'%';
+        GRANT SELECT, INSERT, UPDATE, DELETE ON dataagent_memory.agent_memories TO 'dataagent_memory_app'@'%';
+
+        USE dataagent_demo;
+        -- Seed only a completely empty demo. Do not overwrite edited rows.
+        START TRANSACTION;
+        SET @seed = NOT EXISTS (SELECT 1 FROM customers)
+                AND NOT EXISTS (SELECT 1 FROM products)
+                AND NOT EXISTS (SELECT 1 FROM orders);
+        INSERT INTO customers (id,name,region)
+        SELECT * FROM (
+          SELECT 1,'青禾书店','华东'
+          UNION ALL SELECT 2,'山海工作室','华北'
+          UNION ALL SELECT 3,'南风设计','华南'
+          UNION ALL SELECT 4,'星野工坊','西南') AS samples WHERE @seed;
+        INSERT INTO products (id,name,category,price)
+        SELECT * FROM (
+          SELECT 1,'轻薄笔记本','电脑',5000
+          UNION ALL SELECT 2,'显示器','显示设备',1250
+          UNION ALL SELECT 3,'机械键盘','外设',250
+          UNION ALL SELECT 4,'无线鼠标','外设',100) AS samples WHERE @seed;
+
+        -- Derive the order snapshots from the demo customers and products.
+        INSERT INTO orders (id,customer_id,product_id,region,category,quantity,amount,status,created_at,paid_at)
+        SELECT s.id,c.id,p.id,c.region,p.category,s.qty,p.price*s.qty,s.state,s.ts,
+               IF(s.state='paid',DATE_ADD(s.ts, INTERVAL 10 MINUTE),NULL)
+        FROM (
+          SELECT 101 id,1 cid,1 pid,2 qty,'paid' state,'2026-01-03 09:00:00' ts
+          UNION ALL SELECT 102,2,2,2,'paid','2026-01-12 10:00:00'
+          UNION ALL SELECT 103,3,4,5,'cancelled','2026-01-21 11:00:00'
+          UNION ALL SELECT 104,3,1,1,'paid','2026-02-02 09:00:00'
+          UNION ALL SELECT 105,1,2,2,'paid','2026-02-10 10:00:00'
+          UNION ALL SELECT 106,4,3,2,'paid','2026-02-19 11:00:00'
+          UNION ALL SELECT 107,2,1,1,'cancelled','2026-02-25 12:00:00'
+          UNION ALL SELECT 108,2,1,2,'paid','2026-03-01 10:00:00'
+          UNION ALL SELECT 109,4,2,3,'paid','2026-03-08 12:00:00'
+          UNION ALL SELECT 110,3,3,4,'paid','2026-03-13 13:00:00'
+          UNION ALL SELECT 111,1,4,5,'paid','2026-03-20 14:00:00'
+          UNION ALL SELECT 112,4,4,3,'pending','2026-03-31 23:50:00'
+        ) AS s
+        JOIN customers c ON c.id=s.cid
+        JOIN products p ON p.id=s.pid WHERE @seed;
+        COMMIT;
+
+        GRANT SELECT ON dataagent_demo.customers TO 'data_agent'@'%';
+        GRANT SELECT ON dataagent_demo.products TO 'data_agent'@'%';
+        GRANT SELECT ON dataagent_demo.orders TO 'data_agent'@'%';
+        SQL
+          touch /tmp/dataagent-ready
+          echo "DataAgent MySQL schema ready."
+        ) &
+        exec docker-entrypoint.sh mysqld --character-set-server=utf8mb4 --collation-server=utf8mb4_0900_ai_ci
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          test -f /tmp/dataagent-ready &&
+          MYSQL_PWD="$$READER_PASSWORD" mysql -h 127.0.0.1 -u data_agent -D dataagent_demo -e 'SELECT id FROM orders LIMIT 0' &&
+          MYSQL_PWD="$$MEMORY_PASSWORD" mysql -h 127.0.0.1 -u dataagent_memory_app -D dataagent_memory -e 'SELECT 1 FROM agent_threads LIMIT 0; SELECT 1 FROM agent_memories LIMIT 0'
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 20s
+volumes:
+  mysql_data:
