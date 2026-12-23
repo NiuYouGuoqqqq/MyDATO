@@ -11,9 +11,9 @@ docker compose up -d --wait
 | 数据库 | 表 | 应用账号 |
 |---|---|---|
 | dataagent_demo | customers、products、orders | data_agent 只读 |
-| dataagent_memory | agent_threads、agent_memories | dataagent_memory_app 仅可读写这两张表 |
+| dataagent_memory | agent_threads、agent_memories、agent_run_snapshots | dataagent_memory_app 仅可读写这三张表 |
 
-MySQL 8.0 仅映射本机 127.0.0.1，默认端口 3308。每次容器启动都会检查并创建缺失的库和表。只有三张业务表全部为空时才在一个事务中写入 4 个客户、4 个商品和 12 笔订单。9 笔已支付，合计 35,750 元。记忆表不填充样例。启动不会修改已有表的列定义。旧版 SQLite 记忆的可选导入见项目 README 第 25 节。
+MySQL 8.0 仅映射本机 127.0.0.1，默认端口 3308。每次容器启动都会检查并创建缺失的库和表。只有三张业务表全部为空时才在一个事务中写入 4 个客户、4 个商品和 12 笔订单。9 笔已支付，合计 35,750 元。记忆表不填充样例。启动不会修改已有表的列定义。旧版 SQLite 记忆的可选导入见[MySQL 记忆表与迁移](../../docs/服务与配置.md#memory)。
 
 ```bash
 docker compose ps
