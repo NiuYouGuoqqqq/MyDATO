@@ -80,5 +80,5 @@ def test_failure_closes_connection(client):
 
 @pytest.mark.skipif(os.getenv("DATA_AGENT_TEST_MYSQL") != "1", reason="requires MySQL")
 def test_mysql():
-    result = execute_sql("SELECT 1 AS ok")
+    result = execute_sql("SELECT 1 AS ok", DatabaseSettings(_env_file=".env"))
     assert result.rows == [{"ok": 1}]

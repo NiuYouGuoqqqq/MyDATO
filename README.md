@@ -16,7 +16,7 @@ DataAgent 是面向业务人员的数据分析助手。用户用自然语言提�
 |---|---|---|
 | 业务人员、管理者 | 快速查看业务指标、趋势和排名 | 用自然语言提问，获得有结论、有数据依据的报告 |
 | 数据分析人员 | 探索数据、拆解指标变化 | 自动查看表结构、按口径编写查询，并支持归因计算 |
-| 系统管理员 | 控制不同用户能查看的数据和敏感信息 | 规划支持权限改写和脱敏 |
+| 系统管理员 | 控制不同用户能查看的数据和敏感信息 | 可配置角色和行过滤，未实现脱敏 |
 
 ## 3. 主要使用场景
 
@@ -51,17 +51,35 @@ DataAgent 是面向业务人员的数据分析助手。用户用自然语言提�
 - 查询术语表中的业务定义和 SQL 片段，按已有口径计算指标。
 - 对不确定的枚举值按需查询真实字段值，减少因猜字段值而漏数的情况。
 
+Agent 按需调用以下工具，BIRD 单轮基线仍使用原始 DDL。
+
+| 工具 | 参数示例 | 行为 |
+|---|---|---|
+| get_schema | `{"table_names":["orders"]}` | 从授权目录生成 M-Schema，最多指定 10 张表，不读取样本行 |
+| lookup_term | `{"term":"销售额"}` | 按 glossary.yaml 的别名或指标标识精确匹配，返回当前目录可用的 metrics.yaml 口径 |
+| probe_values | `{"table_name":"orders","column":"status","keyword":"PAID"}` | 通过只读查询按片段匹配，返回最多 10 个去重候选、截断标志及 unique、ambiguous 或 no_match 状态 |
+
+探查词不能含 SQL 通配符 % 或 _。候选值来自数据库，按现有表字段白名单控制访问，未脱敏。多候选或截断时应缩小范围或追问。修改词典后重启服务。
+
 ### 5.3 SQL 安全与查询保护
 
 - 仅允许只读 `SELECT` / `WITH` 查询；阻止写入和危险语句。
 - 校验 SQL 标识符、语句结构、连接数量及行数限制，并按配置强制或补充结果上限。
-- 尚未实现 EXPLAIN 预检查，当前拒绝 JOIN。
+- 尚未实现 EXPLAIN 预检查。角色模式支持带 ON 的内连接、左右外连接以及 UNION。
 - 查询执行设置超时和结果条数上限；大结果集按预览或分页方式返回。
 - SQL 出错时，Agent 可根据错误信息调整并重试，最多 3 次；资源或权限类错误按失败处理。
 
 ### 5.4 数据权限与敏感信息
 
-当前依赖数据库只读账号和表白名单。按用户、角色或部门过滤数据以及敏感列脱敏尚未实现。仅在可信环境中使用，避免暴露业务数据。
+Web API 可选启用 RBAC。未设置 DATA_AGENT_RBAC_FILE 时仍为单令牌模式，只使用只读账号和表字段白名单。CLI、手工脚本和 BIRD 由受信任的本地操作者运行，不经过 Web 鉴权。没有敏感列脱敏，避免授权敏感字段。
+
+1. 参考 [rbac.example.yaml](rbac.example.yaml) 创建角色和账号。示例中 alice 可看华东订单、华东客户及所有产品，bob 可看三个表的全部授权列和行。
+2. 在 .env 设置 `DATA_AGENT_RBAC_FILE=rbac.example.yaml`，分别为 `DATA_AGENT_TOKEN_ALICE` 和 `DATA_AGENT_TOKEN_BOB` 配置不同的随机令牌（至少 24 个可打印 ASCII 字符，无空格）。可分别运行 `openssl rand -hex 32` 生成。只向本人提供对应令牌，不要提交 .env。
+3. 重启所有节点。启用后原 DATA_AGENT_API_TOKEN 不再生效，缺少令牌、未知角色或非法配置会中止启动。用户在网页中输入自己的令牌，无需向模型说明身份。各节点须配置一致。
+
+未授予的表不可见。多个角色对同表的授权取并集，`all` 代表该表全部行，仍受列白名单限制。行规则使用 `{column: region, values: [华东, 华北]}`，整型列用整数，文本列用字符串，匹配遵循 MySQL 的列排序规则。每张业务表需独立配置，不通过外键自动继承。sqlglot 在每个物理表读取处投影允许列并添加过滤，适用于别名、子查询、非递归 CTE、UNION 和多表 JOIN。探针共用执行器。标准指标仍按单表规则校验。
+
+用户和有效授权范围参与记忆与任务命名空间计算。切换角色会切换历史与可恢复任务范围。策略在服务启动时加载。
 
 ### 5.5 指标计算与归因
 
@@ -103,9 +121,9 @@ DataAgent 是面向业务人员的数据分析助手。用户用自然语言提�
 | Agent 运行时编排 | [单次提问与工具循环](src/data_agent/agent/runtime.py) |
 | LLM 调用与流式事件 | [Chat Completions 客户端](src/data_agent/llm/client.py)（模型整轮返回） |
 | SQL 校验和只读查询执行 | `src/data_agent/query/`（已实现基础查询，使用 sqlglot 和 PyMySQL） |
-| 数据权限 SQL 改写 | `src/data_agent/query/permission.py`（待实现） |
+| 数据权限 SQL 改写 | `src/data_agent/query/row_policy.py` |
 | 敏感字段脱敏 | `src/data_agent/query/sensitive.py`（待实现） |
-| 用户权限上下文 | `src/data_agent/agent/context.py`（待实现） |
+| 用户权限上下文 | `src/data_agent/access.py` |
 | 表结构目录 | [`src/data_agent/catalog/schema.py`](src/data_agent/catalog/schema.py) |
 | 指标口径与术语表 | [`src/data_agent/catalog/metrics.py`](src/data_agent/catalog/metrics.py)、[`src/data_agent/catalog/metrics.yaml`](src/data_agent/catalog/metrics.yaml) |
 | 报告与证据 | [Report](src/data_agent/reporting/evidence.py) |
@@ -138,7 +156,7 @@ result = execute_sql("SELECT SUM(amount) AS revenue FROM orders WHERE status = '
 print(result.model_dump())
 ```
 
-默认上限为 100 行，MySQL 查询超时为 5 秒，可用 `DATA_AGENT_DB_MAX_ROWS` 和 `DATA_AGENT_DB_TIMEOUT_SECONDS` 调整。支持单条 SELECT、非递归 CTE、子查询、常用聚合与分组排序。当前拒绝 JOIN、联合查询、跨库引用、注释和未列入白名单的函数。只执行重新生成的 SQL，校验失败抛出 `SQLValidationError`。业务口径由调用方指定，尚未实现 EXPLAIN 预检查、权限改写和脱敏。
+默认上限为 100 行，MySQL 查询超时为 5 秒，可用 `DATA_AGENT_DB_MAX_ROWS` 和 `DATA_AGENT_DB_TIMEOUT_SECONDS` 调整。支持单条 SELECT、非递归 CTE、子查询、常用聚合与分组排序。单令牌模式拒绝 JOIN 和联合查询。所有模式均拒绝跨库引用、注释和未列入白名单的函数。只执行重新生成的 SQL，校验失败抛出 `SQLValidationError`。业务口径由调用方指定，尚未实现 EXPLAIN 预检查、权限改写和脱敏。
 
 ## 12. 第二阶段 Agent 工具系统
 
@@ -324,7 +342,25 @@ curl -N http://127.0.0.1:8000/agent/stream \
   -d '{"question":"2026年第一季度营收是多少？","thread_id":"demo"}'
 ```
 
-GET /health 用于存活检查。POST /agent/query 返回完整 JSON。POST /agent/stream 依次发送 start、进度 progress、report 或 error、done，等待期间有心跳。模型正文整轮返回。服务仅适合单人本地使用，持有令牌者可访问本地用户的会话。thread_id 用于续聊，启用 MySQL 记忆后可跨重启恢复。事件与报告可能包含 SQL 和原始数据。
+### 任务订阅、暂停与恢复
+
+安装 pyproject.toml 中的依赖后运行 `docker compose up -d --wait`。已有部署也需要更新 MySQL 服务，初始化脚本会创建 agent_run_snapshots 表并授权给独立记忆账号。将 `DATA_AGENT_REDIS_URL=redis://127.0.0.1:6379/0` 加到 .env 并重启 API。多节点需使用相同的 Redis、MySQL 记忆库、业务配置、模型、代码版本及固定访问令牌。Redis 仅绑定本机，跨主机请使用受保护的专用服务。
+
+省略 Redis URL 时使用进程内 FakeRedis，只适合单进程调试，重启会丢失事件与任务索引。没有配置 MySQL 记忆账号时，快照仅存于事件后端。任务、事件和暂停保留期约 24 小时，过期 MySQL 快照在后续保存时清理。数据包含对话、SQL、结果与工具参数，按敏感数据保护。
+
+所有任务接口使用相同的 Bearer 鉴权。以下路径以 /agent/runs 为前缀。
+
+| 方法与相对路径 | 用途 |
+|---|---|
+| POST / | 向 /agent/runs 提交 question、thread_id，取得 run_id |
+| GET /{run_id} | 查看状态 running、stopping、paused、completed 或 failed |
+| GET /{run_id}/stream | 以 Last-Event-ID 请求头传入最后处理的 Redis Stream ID，默认 0-0，从下一条开始补发并实时订阅 |
+| POST /{run_id}/stop | 请求协作式暂停。收到 paused 事件后才能恢复 |
+| POST /{run_id}/resume | 沿用原 run_id，从快照指定的节点恢复，重新订阅时携带原游标 |
+
+网页短暂断线后自动重连，重试用尽可手动连接。刷新后在同一标签页重新设置令牌，按 sessionStorage 中的任务 ID 重放。暂停会保留会话，其他提交返回 409，直到恢复完成或保留期结束。模型请求和单次工具执行不会被强杀。Redis 锁租期 60 秒，每 20 秒续租。执行线程随服务进程退出，进程崩溃不会自动生成快照或由其他节点接管。同步 /agent/query 共用会话锁，不提供续传。
+
+GET /health 用于存活检查。POST /agent/query 返回完整 JSON。POST /agent/stream 依次发送 start、进度 progress、report 或 error、done，等待期间有心跳。模型正文整轮返回。默认单令牌模式下持有令牌者可访问本地用户的会话。thread_id 用于续聊，启用 MySQL 记忆后可跨重启恢复。事件与报告可能包含 SQL 和原始数据。
 
 ## 22. 第 15 阶段 · 回归评测和执行追踪
 
@@ -350,7 +386,7 @@ PYTHONPATH=src .venv/bin/python -m data_agent.evaluate
 4. 点击图表右上角切换可用图表和表格视图。折线和柱状图按查询返回顺序等距排列，散点图使用数值坐标。多指标可切换数值列。单行、超过 500 行或缺少可用数值列时显示表格。分期汇总可按指标名和周期合并展示，请核对各期 SQL 的过滤条件。图表按浏览器数值精度显示，精确值请查看数据表。
 5. 展开报告下方的证据和执行过程查看 SQL、任务及调用耗时。导出 JSON 包含当前对话已完成报告和原始数据。
 
-访问令牌仅保存在页面内存，刷新后需要重新填写。开启 MySQL 记忆后，连接成功会载入最近会话列表。停止接收会断开 SSE，已经提交的模型请求或数据库操作可能继续执行。本服务面向单用户本机使用。
+访问令牌仅保存在页面内存，刷新后需要重新填写。开启 MySQL 记忆后，连接成功会载入最近会话列表。点击暂停会请求在下一安全位置保存进度，网络断开时后台继续执行。多用户访问请启用第 5.4 节的角色策略。
 
 ## 24. 通过查询证据生成图表
 
@@ -380,7 +416,7 @@ Agent 可以调用 `charts`，传入本轮查询的证据 ID、图表类型、�
 | agent_threads | scope_id, thread_id | title、history 近期问答、summary 滚动摘要、tasks 任务、checkpoint_id、graph_state 和 metadata | scope_id, updated_at DESC |
 | agent_memories | scope_id, kind, memory_key | prefs 的 payload 保存偏好，cases 保存主题、工具步骤和带占位符的 SQL 模板 | scope_id, kind, updated_at DESC |
 
-scope_id 由用户标识、模型与服务地址、业务库地址、库名、只读账号和列白名单计算。更换这些配置会切换记忆范围。长期记忆跨会话共享，不依赖具体 thread_id，因此清空会话不会删除偏好或分析案例。网页按单人使用设计，默认与 CLI 的 local 用户共享范围，访问令牌持有人可读取该范围的历史问答。
+scope_id 由用户标识、模型与服务地址、业务库地址、库名、只读账号和列白名单计算。更换这些配置会切换记忆范围。长期记忆跨会话共享，不依赖具体 thread_id，因此清空会话不会删除偏好或分析案例。未启用 RBAC 时网页默认与 CLI 的 local 用户共享范围，访问令牌持有人可读取该范围的历史问答。
 
 ### 在新的本机案例环境启用
 
@@ -400,3 +436,66 @@ scope_id 由用户标识、模型与服务地址、业务库地址、库名、�
 - 命令行运行 `.venv/bin/python manual_query.py --mysql --agent --session local`。使用 /history、/summary、/tasks 和 /memories 检查状态。/clear 删除当前会话，/forget-all 删除当前作用域长期记忆。未配置记忆库时继续使用原有内存或 SQLite 模式。
 - 每个会话保留最新成功检查点，默认最近 6 轮且合计不超过 12000 字符，较早内容压缩为摘要。此存储仅支持外层对话图的退出保存，不支持任意节点恢复和历史版本回滚。每个范围最多 8 项偏好与 50 个分析案例。
 - 问答和摘要以明文存储，可能包含业务信息。原始工具结果、图表和完整报告未单独归档。重开会话时如需原图，请提前导出报告或重新查询。记忆表跟随 MySQL 数据卷保存，删除卷会丢失记忆。
+
+## BIRD Dev 单轮 Text-to-SQL 基线
+
+解压 BIRD Dev，确保目录中有 dev.json 和 dev_databases/<db_id>/<db_id>.sqlite。
+在仓库根目录执行以下命令，按实际情况修改数据路径。
+
+```bash
+BIRD="$HOME/Downloads/dev_20240627"
+# 离线验证参考 SQL，不调用模型
+PYTHONPATH=src .venv/bin/python -m data_agent.bird "$BIRD" --check --limit 120
+# 真实模型调用，使用 .env 的模型配置，产生 API 用量
+PYTHONPATH=src .venv/bin/python -m data_agent.bird "$BIRD" --limit 10 --seed 42 --out .dataagent/bird/dev10
+```
+
+按 difficulty 比例分层抽样。--limit 0 代表全量，改变规模或模型时请使用新输出目录。
+每题一次请求，temperature=0，输入为 SQLite 建表语句、官方 evidence 和问题。无示例、工具、纠错或 Agent 循环。
+标准 SQL 只在本地执行。独立的 SQLite 只读执行器允许 JOIN 等基准题所需语法，不改变业务 MySQL 的安全规则。
+
+按 [BIRD EX 参考实现](https://github.com/AlibabaResearch/DAMO-ConvAI/blob/main/bird/llm/src/evaluation.py) 比较返回行集合，忽略重复行和行顺序，保留列顺序。
+EX = 结果集合相同的题数 / 总题数。预测 SQL 错误或超时计错，每条 SQL 默认 30 秒，使用 SQLite 进度回调检查。
+参考 SQL 或 API 异常会中止运行，可用相同命令续跑。manifest.json 保存配置和题号，results.jsonl 逐题保存预测及状态，
+summary.json 汇总总体和各难度 EX。重复执行会复用已完成题目，独立复测请另选目录。
+小样本结果仅用于验证链路，不能作为完整 Dev 成绩。
+
+## 可复现的对照评测与错题诊断
+
+[评测系统使用说明](docs/评测系统使用说明.md)涵盖环境准备、分组评测、结果读取和工程专项测试。
+
+在项目根目录运行。所有模型请求使用 .env 配置并消耗 API 用量。BIRD 仅使用公开数据，业务评测必须连接独立的、未混入真实记录的合成演示库，禁止连接生产库。模型可见工具样本，裁判和诊断器可见参考数据。原始输出含问题、SQL、工具参数和结果，仅保存在本机受限目录，禁止公开上传。
+
+```bash
+export PYTHONPATH=src
+BIRD="$HOME/Downloads/dev_20240627"
+OUT=.dataagent/eval
+.venv/bin/python -m data_agent.evaluation.bird_run "$BIRD" "$OUT/base" --mode baseline
+for mode in schema probe agent; do
+  .venv/bin/python -m data_agent.evaluation.bird_run "$BIRD" "$OUT/$mode" --mode "$mode"
+done
+# 以下端口对应独立测试库，若端口已被使用，先更换
+DATA_AGENT_DB_PORT=13389 DATA_AGENT_REDIS_PORT=16389 docker compose -p mydato-evaluation up -d --wait
+DATA_AGENT_DB_PORT=13389 .venv/bin/python -m data_agent.evaluation.business "$OUT/business100"
+.venv/bin/python -m data_agent.evaluation.diagnose "$OUT/agent" --bird-root "$BIRD" --limit 3
+.venv/bin/python -m data_agent.evaluation.diagnose "$OUT/business100" --limit 3
+.venv/bin/python -m data_agent.evaluation.report "$OUT"
+```
+
+- 默认 BIRD 120 题，seed 42。四组使用同一份 dev.json 和题号。schema 使用全量 M-Schema，probe 加入按需探查，agent 再提供 SQL 试执行反馈。模型决定是否调用工具。试查只读、最多采样 5 行，评分执行最终 SQL。增强组是 SQLite 专用评测循环，与线上 MySQL 策略隔离。
+- 业务组使用真实 LangGraph Agent 和 MySQL 工具，四个时间窗口、五个地区范围、四种聚合构成 80 道单值题，另有 20 道柱状图题。Gold SQL 独立执行。可用 --judge 指定同一服务的其他裁判模型。原始规则严格比较聚合表达式与数值，事后复核单列非空 COALESCE 等价结果。
+- 每组 manifest.json 记录题号和配置，cases/ 按题号原子落盘，重复命令跳过已完成项。更换模型、代码、提示词或数据库后请使用新的 OUT。不要让两次执行同时写同一目录。--workers 控制并发。
+- 评测 Trace 随 cases 保存，业务 run_id 为本地评测标识。诊断 CLI 可传 --id 题号或业务 run_id，检查轮次、首次出现、证据和 SQL。诊断只访问本次评测提供的 Trace，未开放线上用户日志接口。诊断结果是候选原因。
+- report.md 汇总 EX、延迟、Token、业务评分与诊断，paired.json 保存逐题变化。模型采样、网络并发和数据库状态均可能影响结果。评测集未做人类评分校准。
+
+### 综合业务场景评测
+
+`--suite scenarios` 加载独立的综合题集，共 23 个场景，其中 7 个为多轮对话。覆盖趋势、排名、占比、环比、多指标、地区归因、术语、空结果、追问、澄清和更正。每个场景用独立 Agent 和会话，同一场景的后续问题共享会话历史。标准事实由合成演示库的查询结果和 Python 计算生成，只有评分器能看到标准答案。
+
+```bash
+DATA_AGENT_DB_PORT=13389 PYTHONPATH=src .venv/bin/python -m data_agent.evaluation.business .dataagent/eval/scenarios --suite scenarios
+```
+
+生成题集和标准答案时可加 `--gold-only`，并使用单独的输出目录。运行完成后，`dataset.json` 保存每轮问题和标准事实，`cases/` 保存逐轮报告、裁判分数和 Trace，`summary.json` 分别统计场景、轮次和类别。所有轮次通过才计为场景通过。澄清轮检查是否提前查数，图表轮核验类型和来源数据，其余题检查查询证据并由裁判核对文字答案和数值。前序 Agent 执行失败时，依赖该轮的后续问题记为阻断。
+
+用 `data_agent.evaluation.diagnose` 可诊断场景的首个未通过轮次。综合结果位于默认的 `.dataagent/eval/scenarios` 时，`data_agent.evaluation.report .dataagent/eval` 也会汇总该题集。

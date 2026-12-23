@@ -1,0 +1,17 @@
+roles:
+  east:
+    orders: {column: region, values: [华东]}
+    customers: {column: region, values: [华东]}
+  catalog:
+    products: all
+  analyst:
+    orders: all
+    customers: all
+    products: all
+users:
+  alice:
+    token_env: DATA_AGENT_TOKEN_ALICE
+    roles: [east, catalog]
+  bob:
+    token_env: DATA_AGENT_TOKEN_BOB
+    roles: [analyst]

@@ -84,3 +84,22 @@ def test_mysql_tool_execution(metadata, monkeypatch):
     result = build_registry(settings=config).execute("query_sql", {"sql": "SELECT price FROM products"})
     assert result["data"]["rows"] == [{"price": 5}]
     assert "LIMIT 101" in cursor.execute.call_args.args[0]  # one sentinel row
+
+
+def test_disambiguation_scoped_to_catalog(metadata):
+    config = settings(allowed_columns={"sales": {"id", "item_id"}, "items": {"id"}})
+    metadata.fetchall.side_effect = [
+        [column("sales", "id"), column("sales", "item_id"), column("sales", "secret"),
+         column("items", "id")],
+        [("sales", "item_id", "items", "id"), ("sales", "id", "hidden", "id")],
+    ]
+    executor = MagicMock()
+    registry = build_registry(executor, settings=config)
+    schema = registry.execute("get_schema", {"table_names": ["sales", "items"]})["data"]["schema"]
+    assert "sales.item_id = items.id" in schema
+    assert "Primary Key" in schema and "字段注释" in schema
+    assert "secret" not in schema and "hidden" not in schema
+    assert not registry.execute("get_schema", {"table_names": ["hidden"]})["ok"]
+    assert not registry.execute("lookup_term", {"term": "营收"})["ok"]
+    assert not registry.execute("probe_values", dict(table_name="sales", column="secret", keyword="a"))["ok"]
+    executor.assert_not_called()

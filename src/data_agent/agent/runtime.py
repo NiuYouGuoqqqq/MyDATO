@@ -6,7 +6,7 @@ from time import perf_counter
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Annotated, Literal, Protocol, TypedDict
+from typing import Annotated, Literal, NotRequired, Protocol, TypedDict
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
@@ -15,6 +15,7 @@ from langgraph.runtime import Runtime
 from data_agent.llm.client import ModelError, Turn
 from data_agent.reporting.evidence import Report, current_report
 from data_agent.tools import ToolRegistry
+from .execution import boundary, execution
 from .memory import ConversationMemory
 from .long_term import LongTermMemory
 from .prompts import SYSTEM_PROMPT
@@ -38,6 +39,7 @@ class AgentState(TypedDict):
     rejected: int
     tasks: list[Task]
     reminded: bool
+    partial_replies: NotRequired[list[dict]]
 
 
 @dataclass(frozen=True)
@@ -68,12 +70,17 @@ class Agent:
         builder.add_node("planner", self._plan)
         builder.add_node("model", self._call_model)
         builder.add_node("tools", self._execute_tools)
-        builder.add_edge(START, "planner")
-        builder.add_conditional_edges("planner", self._after_plan, {"execute": "model", "clarify": END})
-        builder.add_conditional_edges("model", route_after_model, {"tools": "tools", "finish": END, "retry": "model"})
+        def entry(state):
+            active = execution.get()
+            return active.snapshot["node"] if active and active.snapshot else "planner"
+
+        builder.add_node("finish", lambda state: boundary("finish", state) or {})
+        builder.add_conditional_edges(START, entry, ["planner", "model", "tools", "finish"])
+        builder.add_edge("finish", END)
+        builder.add_conditional_edges("planner", self._after_plan, {"execute": "model", "clarify": "finish"})
+        builder.add_conditional_edges("model", route_after_model, {"tools": "tools", "finish": "finish", "retry": "model"})
         builder.add_edge("tools", "model")
-        # Only the outer conversation graph persists state. Budgets and tool
-        # messages belong to a single question, even when invoked as a subgraph.
+        # Only explicit pause snapshots include intermediate tool messages.
         self.graph = builder.compile(checkpointer=False)
         self.long_term = long_term
         self.memory = ConversationMemory(
@@ -86,6 +93,7 @@ class Agent:
         return "clarify" if state["messages"][-1]["role"] == "assistant" else "execute"
 
     def _plan(self, state: AgentState, runtime: Runtime[RunContext]) -> dict:
+        boundary("planner", state)
         question = state["messages"][-1]["content"]
         if not needs_plan(question):
             return {"tasks": []}
@@ -114,6 +122,7 @@ class Agent:
         return {"tasks": tasks, "steps": 1}
 
     def _call_model(self, state: AgentState, runtime: Runtime[RunContext]) -> dict:
+        boundary("model", state)
         messages = state["messages"].copy()
         schemas = runtime.context.schemas
         tasks = state["tasks"]
@@ -148,13 +157,17 @@ class Agent:
                 "messages": [turn.model_dump(exclude_none=True)]}
 
     def _execute_tools(self, state: AgentState, runtime: Runtime[RunContext]) -> dict:
+        boundary("tools", state)
         trace = runtime.context.trace
         rejected = state["rejected"]
         tasks = [task.model_copy() for task in state["tasks"]]
         ready = {t.id for t in tasks if t.status == "completed"}
-        replies = []
+        replies = list(state.get("partial_replies", []))
         report = current_report.get()
-        for call in state["messages"][-1]["tool_calls"]:
+        calls = state["messages"][-1]["tool_calls"]
+        for call in calls[len(replies):]:
+            if replies:
+                boundary("tools", {**state, "partial_replies": replies, "tasks": tasks, "rejected": rejected})
             started = perf_counter()
             fn = call["function"]
             name, arguments = fn["name"], fn["arguments"]
@@ -200,7 +213,7 @@ class Agent:
                 rejected += 1
                 if rejected >= 4:
                     raise AgentError("SQL 校验连续修正 3 次仍未通过")
-        return {"messages": replies, "rejected": rejected, "tasks": tasks}
+        return {"messages": replies, "rejected": rejected, "tasks": tasks, "partial_replies": []}
 
     def run(self, question: str, trace: Callable[[str], None] | None = None, *,
             thread_id: str | None = None) -> str:
@@ -210,7 +223,9 @@ class Agent:
                    thread_id: str | None = None) -> Report:
         if not question.strip():
             raise ValueError("问题不能为空")
-        report = Report(question=question.strip())
+        active = execution.get()
+        report = (Report.model_validate(active.snapshot["report"]) if active and active.snapshot
+                  else Report(question=question.strip()))
         token = current_report.set(report)
         start = perf_counter()
         try:
@@ -243,11 +258,17 @@ class Agent:
                          *background, *history, {"role": "user", "content": question}],
             "steps": 0, "seen": set(), "rejected": 0, "tasks": [], "reminded": False,
         }
+        active = execution.get()
+        if active and active.snapshot:
+            state = active.restore()
+        initial_count = active.snapshot["initial_count"] if active and active.snapshot else len(state["messages"])
+        if active:
+            active.initial_count = initial_count
         result = self.graph.invoke(
             state,
             context=RunContext(self.registry.schemas(), trace),
             # Each model round uses at most two graph steps.
-            config={"recursion_limit": 2 * self.max_steps + 3},
+            config={"recursion_limit": 2 * self.max_steps + 5},
         )
         report = current_report.get()
         if report is not None:
@@ -256,7 +277,7 @@ class Agent:
             report.tasks = [t.model_dump() for t in result["tasks"]]
         if self.long_term:
             try:
-                self.long_term.learn(question, result["messages"][len(state["messages"]):])
+                self.long_term.learn(question, result["messages"][initial_count:])
             except Exception as exc:
                 logging.warning("长期记忆保存失败 (%s)", type(exc).__name__)
         return result["messages"][-1]["content"], [t.model_dump() for t in result["tasks"]]

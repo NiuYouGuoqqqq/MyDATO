@@ -13,7 +13,11 @@ from data_agent.analysis.periods import period
 from data_agent.query.semantics import validate_metric
 from data_agent.reporting.evidence import current_report
 
+from data_agent.access import ScopedDatabase
 from data_agent.config import DatabaseSettings
+from data_agent.catalog.glossary import lookup_term
+from data_agent.catalog.mschema import render_schema
+from data_agent.query.probe import candidates, probe_sql
 from data_agent.catalog.metrics import load_metrics
 from data_agent.catalog.schema import TABLES
 from data_agent.query.executor import QueryResult, execute_sql
@@ -25,6 +29,19 @@ from .registry import ToolRegistry
 
 class TableArgs(ToolArgs):
     table_name: str = Field(min_length=1, description="list_tables 返回的表名，如 orders")
+
+
+class SchemaArgs(ToolArgs):
+    table_names: list[str] = Field(min_length=1, max_length=10, description="需要查看的授权表名列表")
+
+
+class TermArgs(ToolArgs):
+    term: str = Field(min_length=1, max_length=100, description="单个业务术语，如销售额")
+
+
+class ProbeArgs(TableArgs):
+    column: str = Field(min_length=1, description="已确认的枚举字段名")
+    keyword: str = Field(min_length=1, max_length=80, description="候选值片段，不含 % 或 _")
 
 
 class MetricArgs(ToolArgs):
@@ -62,6 +79,25 @@ def build_registry(executor: Callable[[str], QueryResult] | None = None, *,
                         "comment": table.comment, "fields": table.fields,
                         "foreign_keys": table.foreign_keys}
         raise ToolError("unknown_table", "表不可用，请调用 list_tables 查看允许访问的表")
+
+    def get_schema(table_names):
+        tables = [describe_table(name) for name in dict.fromkeys(table_names)]
+        return {"schema": render_schema(settings.database if settings else "sample", tables)}
+
+    def resolve_term(term):
+        metrics = settings.catalog.get().metrics if settings else load_metrics()
+        match = lookup_term(term, metrics)
+        if not match:
+            raise ToolError("unknown_term", "未匹配到可用指标，请向用户确认口径")
+        return match
+
+    def probe_values(table_name, column, keyword):
+        columns = settings.catalog.get().columns if settings else TABLES
+        try:
+            sql = probe_sql(table_name, column, keyword, columns)
+        except SQLValidationError as exc:
+            raise ToolError("invalid_probe", str(exc)) from exc
+        return candidates(query_sql(sql))
 
     def get_metric(metric_name: str) -> dict:
         metrics = settings.catalog.get().metrics if settings else load_metrics()
@@ -104,6 +140,10 @@ def build_registry(executor: Callable[[str], QueryResult] | None = None, *,
     registry.register(Tool("list_tables", "列出允许查询的业务表", ToolArgs, list_tables))
     registry.register(Tool("describe_table", "查看允许查询的字段及可用的类型、主键、注释和外键信息", TableArgs, describe_table))
     registry.register(Tool("get_metric", "获取指标定义、聚合表达式、时间字段和过滤条件", MetricArgs, get_metric))
+    registry.register(Tool("get_schema", "读取指定表的 M-Schema，含字段与外键", SchemaArgs, get_schema))
+    registry.register(Tool("lookup_term", "精确匹配业务术语并返回指标及 SQL 口径", TermArgs, resolve_term))
+    registry.register(Tool("probe_values", "按片段探查单列真实取值，最多十个，供消歧使用", ProbeArgs, probe_values))
     register_analysis(registry)
-    registry.register(Tool("query_sql", "执行受限只读查询，返回列名、数据行和行数", SQLArgs, query_sql))
+    capabilities = "支持带 ON 的 INNER/LEFT/RIGHT JOIN 和 UNION" if isinstance(settings, ScopedDatabase) else "仅限单表，不支持 JOIN 和 UNION"
+    registry.register(Tool("query_sql", "执行受限只读查询，" + capabilities, SQLArgs, query_sql))
     return registry

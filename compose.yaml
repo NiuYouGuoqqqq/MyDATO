@@ -2,6 +2,13 @@
 # Only credentials and the host port come from .env. No external SQL files.
 name: dataagent-demo
 services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:${DATA_AGENT_REDIS_PORT:-6379}:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
   mysql:
     image: mysql:8.0
     ports:
@@ -69,6 +76,12 @@ services:
         CREATE DATABASE IF NOT EXISTS dataagent_memory
           CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
         USE dataagent_memory;
+        CREATE TABLE IF NOT EXISTS agent_run_snapshots (
+          run_id CHAR(32) PRIMARY KEY,
+          payload JSON NOT NULL,
+          expires_at DATETIME NOT NULL,
+          INDEX(expires_at)
+        );
 
         CREATE TABLE IF NOT EXISTS agent_threads (
           scope_id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL COMMENT '用户、模型和数据源配置的摘要',
@@ -103,6 +116,7 @@ services:
         SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES';
         CREATE USER IF NOT EXISTS 'data_agent'@'%' IDENTIFIED BY '$$reader';
         CREATE USER IF NOT EXISTS 'dataagent_memory_app'@'%' IDENTIFIED BY '$$writer';
+        GRANT SELECT, INSERT, UPDATE, DELETE ON dataagent_memory.agent_run_snapshots TO 'dataagent_memory_app'@'%';
         GRANT SELECT, INSERT, UPDATE, DELETE ON dataagent_memory.agent_threads TO 'dataagent_memory_app'@'%';
         GRANT SELECT, INSERT, UPDATE, DELETE ON dataagent_memory.agent_memories TO 'dataagent_memory_app'@'%';
 
@@ -168,3 +182,4 @@ services:
       start_period: 20s
 volumes:
   mysql_data:
+  redis_data:

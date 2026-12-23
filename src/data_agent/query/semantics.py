@@ -29,7 +29,7 @@ def conjuncts(node):
 
 def validate_metric(tree: exp.Expression, metric_name: str | None = None, window=None,
                     question: str = "") -> None:
-    if not isinstance(tree, exp.Select):
+    if not isinstance(tree, (exp.Select, exp.Union)):
         raise SQLValidationError("只允许 SELECT")
     projections = {p.alias_or_name.lower(): p.unalias() for p in tree.selects}
     sums = [s for s in tree.find_all(exp.Sum) if any(c.name == "amount" for c in s.find_all(exp.Column))]

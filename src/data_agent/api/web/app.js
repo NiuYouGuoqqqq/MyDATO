@@ -102,7 +102,9 @@ function showTurn(turn){
   feed.append(article)
   if(turn.report)reportView(turn,reply)
   else if(turn.error){
-    reply.append(el('p','warn',turn.error),button('重新编辑',()=>fill(turn.q)))
+    reply.append(el('p','warn',turn.error))
+    if(turn.run && !turn.done)reply.append(button(turn.paused?'继续执行':'重新连接',()=>follow(turn,turn.paused)))
+    else reply.append(button('重新编辑',()=>fill(turn.q)))
     if(turn.logs.length)reply.append(el('pre','',turn.logs.join('\n')))
   }else{
     const progress=details('正在分析…','line')
@@ -133,7 +135,7 @@ function render(){
 }
 async function readMemory(path){
   const res=await fetch('/agent/'+path,{cache:'no-store',headers:{Authorization:'Bearer '+token}})
-  if(res.status===401){token='';throw Error('访问令牌无效，请重新设置')}
+  if(res.status===401){throw Error('访问令牌无效，请重新设置')}
   if(!res.ok)throw Error('读取历史会话失败')
   return res.json()
 }
@@ -197,13 +199,21 @@ async function* events(stream){
       buffer=blocks.pop()
       for(const block of blocks){
         const name=block.match(/^event: (.+)$/m)?.[1]
-        if(name)yield [name,JSON.parse(block.match(/^data: (.+)$/m)[1])]
+        if(name)yield [name,JSON.parse(block.match(/^data: (.+)$/m)[1]),block.match(/^id: (.+)$/m)?.[1]]
       }
     }
   }finally{reader.releaseLock()}
 }
 async function submit(){
-  if(controller){controller.abort();return}
+  if(controller){
+    if(!controller.run)return toast('正在创建任务')
+    try{
+      await requestRun('/'+controller.run+'/stop',{})
+      toast('已请求暂停，等待当前步骤结束')
+    }catch(e){toast(e.message)}
+    return
+  }
+  if(current.turns.at(-1)?.paused)return toast('请先继续执行已暂停的任务')
   const q=input.value.trim()
   if(!q)return
   if(!token)return auth(true)
@@ -212,30 +222,89 @@ async function submit(){
   if(!current.turns.length)current.title=q.slice(0,45)
   const turn={q,logs:[]}
   current.turns.push(turn)
-  controller=new AbortController()
-  $('#send').title='停止接收';$('#send').replaceChildren(icon('stop'))
+  await follow(turn)
+}
+
+async function requestRun(path,body){
+  const response=await fetch('/agent/runs'+path,{
+    method:body?'POST':'GET',body:JSON.stringify(body),
+    headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'}})
+  if(response.status===404)sessionStorage.removeItem('dataagent.run.'+path.split('/')[1])
+  if(!response.ok)throw Error((await response.json()).detail||'任务请求失败')
+  return response.json()
+}
+
+async function restoreRuns(){
+  for(const key of Object.keys(sessionStorage).filter(k=>k.startsWith('dataagent.run.'))){
+    const run=key.slice('dataagent.run.'.length)
+    if(!/^[a-f0-9]{32}$/.test(run))continue
+    try{
+      const data=await requestRun('/'+run)
+      if(sessions.some(s=>s.turns.some(t=>t.run===run)))continue
+      const turn={q:data.question,run,logs:[],error:'任务可重新连接'}
+      const savedIndex=saved.findIndex(s=>s.id===data.thread_id)
+      if(savedIndex!==-1)saved.splice(savedIndex,1)
+      const session={id:data.thread_id,title:turn.q.slice(0,45),turns:[turn]}
+      sessions.unshift(session)
+      if(!controller){await openSession(session);follow(turn)}
+    }catch(e){toast(e.message)}
+  }
+}
+
+async function follow(turn,resume=false){
+  if(controller)return
+  controller=turn
+  turn.error=''
+  $('#send').title='暂停执行';$('#send').replaceChildren(icon('stop'))
   input.required=false
   render();scroll.scrollTop=scroll.scrollHeight
   try{
-    const response=await fetch('/agent/stream',{method:'POST',signal:controller.signal,
-      headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
-      body:JSON.stringify({question:q,thread_id:current.id})})
-    if(response.status===401){token='';throw Error('访问令牌无效，请重新编辑并发送问题。')}
-    if(!response.ok)throw Error('连接失败，HTTP '+response.status)
-    for await(const [name,data] of events(response.body)){
-      if(name==='progress'){
-        const follow=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<80
-        turn.logs.push(data.message)
-        const pre=feed.lastChild.querySelector('pre')
-        pre.textContent=turn.logs.join('\n');pre.scrollTop=pre.scrollHeight
-        if(follow)scroll.scrollTop=scroll.scrollHeight
-      }
-      if(name==='report')turn.report=data
-      if(name==='error')throw Error(data.message)
+    if(!turn.run){
+      const data=await requestRun('',{question:turn.q,thread_id:current.id})
+      turn.run=data.run_id
+      sessionStorage.setItem('dataagent.run.'+turn.run,'1')
     }
-    if(!turn.report)throw Error('连接已中断，未收到完整报告。')
+    const path='/'+turn.run
+    if(resume){
+      await requestRun(path+'/resume',{})
+      turn.paused=false
+    }
+    for(let attempt=0;!turn.done;attempt++){
+      try{
+        const res=await fetch('/agent/runs'+path+'/stream',{
+          headers:{Authorization:'Bearer '+token,'Last-Event-ID':turn.cursor||'0-0'}})
+        if(!res.ok)throw Error('连接失败，HTTP '+res.status)
+        for await(const [name,data,id] of events(res.body)){
+          if(name==='progress'){
+            const stick=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<80
+            turn.logs.push(data.message)
+            const pre=feed.lastChild.querySelector('pre')
+            if(pre){pre.textContent=turn.logs.join('\n');pre.scrollTop=pre.scrollHeight}
+            if(stick)scroll.scrollTop=scroll.scrollHeight
+          }
+          if(name==='report')turn.report=data
+          if(name==='error')turn.error=data.message
+          if(name==='done')turn.done=true
+          turn.cursor=id
+          attempt=0
+        }
+        if(!turn.done){
+          const state=await requestRun(path)
+          if(state.status==='paused'){
+            turn.paused=true
+            turn.error='已暂停，执行进度已保存。'
+            return
+          }
+          throw Error('事件连接中断')
+        }
+      }catch(e){
+        if(attempt>=5)throw e
+        await new Promise(resolve=>setTimeout(resolve,Math.min(500*2**attempt,5000)))
+      }
+    }
+    sessionStorage.removeItem('dataagent.run.'+turn.run)
   }catch(e){
-    turn.error=controller.signal.aborted?'已停止接收，服务端请求可能仍在执行。':e.message
+    turn.error=e.message
   }finally{
     controller=null;input.required=true
     $('#send').title='发送问题';$('#send').replaceChildren(icon('send'))
@@ -246,11 +315,17 @@ $('#auth').onsubmit=async e=>{
   e.preventDefault()
   const value=$('#token').value.trim()
   if(!/^[\x21-\x7e]+$/.test(value)){ $('#hint').textContent='请检查令牌是否包含空格或非 ASCII 字符';return }
+  if(token && value!==token){
+    if(controller)return toast('请等待当前任务结束或暂停后再切换用户')
+    sessions.length=saved.length=0
+    current=examples[0];input.value='';loading=null;pending=false
+    render()
+  }
   token=value;dialog.close()
   if(pending){
     submit()
     await loadSaved()
-  }else if(await loadSaved())toast('已连接，历史会话已更新')
+  }else if(await loadSaved()){await restoreRuns();navigation();toast('已连接，历史会话已更新')}
 }
 dialog.onclose=()=>$('#token').value=''
 $('#cancel').onclick=()=>dialog.close()

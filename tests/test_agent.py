@@ -35,7 +35,7 @@ def test_sdk_multiple_tools_and_isolation():
         assert agent.run("有哪些表") == "有 orders"
         assert agent.run("统计最近的营收") == "请确认时间范围"
     request = create.call_args_list[1].kwargs
-    assert request["model"] == "test" and len(request["tools"]) == 8
+    assert request["model"] == "test" and request["tools"] == agent.registry.schemas()
     messages = request["messages"]
     assert messages[2] == first.model_dump(exclude_none=True)
     assert [m["tool_call_id"] for m in messages[3:]] == ["a", "b"]

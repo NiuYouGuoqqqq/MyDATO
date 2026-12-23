@@ -11,7 +11,8 @@ if __name__ == "__main__":
     root = Path(__file__).resolve().parent
     os.chdir(root)
     sys.path.insert(0, str(root / "src"))
-    if not (os.getenv("DATA_AGENT_API_TOKEN") or dotenv_values(".env").get("DATA_AGENT_API_TOKEN")):
+    env = {**dotenv_values(".env"), **os.environ}
+    if not env.get("DATA_AGENT_API_TOKEN") and not env.get("DATA_AGENT_RBAC_FILE"):
         token = secrets.token_urlsafe(32)
         os.environ["DATA_AGENT_API_TOKEN"] = token
         print(f"本次临时访问令牌（仅供本人复制到页面，请勿分享）\n{token}", flush=True)
