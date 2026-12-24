@@ -8,6 +8,7 @@ import sqlglot
 from data_agent.query.semantics import canonical
 from pydantic import ValidationError
 from pathlib import Path
+from time import perf_counter
 from uuid import uuid4
 
 from openai import OpenAI
@@ -16,10 +17,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from data_agent.agent.runtime import Agent, AgentError
 from data_agent.analysis.periods import period
 from data_agent.config import DatabaseSettings, ModelSettings
-from data_agent.llm.client import Turn
+from data_agent.llm.client import ModelError
+from data_agent.agent.prompts import SYSTEM_PROMPT
 from data_agent.query.executor import execute_sql
 from data_agent.tools import build_registry
-from .common import Meter, batch, save
+from .observability import instrument
+from .common import Meter, TracedChat, batch, save
 
 METRICS = [("营收（元）", "SUM(amount)"), ("订单笔数", "COUNT(*)"),
            ("商品总件数", "SUM(quantity)"), ("最大单笔金额（元）", "MAX(amount)")]
@@ -97,24 +100,17 @@ def checks(evidence, case, equivalent=False):
     return False
 
 
-class TracedChat:
-    def __init__(self, meter):
-        self.meter = meter
-
-    def chat(self, messages, tools):
-        response = self.meter.ask(messages, tools=tools, tool_choice="auto")
-        self.meter.calls[-1]["messages"] = messages.copy()
-        return Turn(content=response.content, tool_calls=[t.model_dump() for t in response.tool_calls or []])
-
-
 def evaluate(case, db, client, model, judge_model):
     meter = Meter(client, model)
-    agent = Agent(TracedChat(meter), build_registry(settings=db), max_steps=12)
+    agent = Agent(TracedChat(meter), instrument(build_registry(settings=db)))
     item = dict(run_id=uuid4().hex, question=case["question"], gold=case["gold"], trace=meter.calls)
+    started = perf_counter()
     try:
         report = agent.run_report(case["question"]).model_dump(mode="json")
-    except AgentError as exc:
-        return dict(**item, **meter.stats(), status="agent_error", error=str(exc))
+    except (AgentError, ModelError) as exc:
+        return dict(**item, **meter.stats(), status="agent_error", error=str(exc),
+                    response_ms=round(1000 * (perf_counter() - started)))
+    item["response_ms"] = round(1000 * (perf_counter() - started))
     valid = checks(report["evidence"], case)
     judge = Meter(client, judge_model)
     content = dict(question=case["question"], gold=case["gold"], answer=report["answer"],
@@ -182,10 +178,11 @@ def main():
         return
     cfg = ModelSettings(_env_file=".env")
     judge = args.judge or cfg.data_agent_model
-    manifest = dict(dataset=digest, rubric=RUBRIC, model=cfg.data_agent_model, judge=judge,
+    manifest = dict(dataset=digest, system_hash=hashlib.sha256(SYSTEM_PROMPT.encode()).hexdigest(),
+                    rubric=RUBRIC, model=cfg.data_agent_model, judge=judge,
                     ids=[c["question_id"] for c in cases])
     if args.suite == "scenarios":
-        manifest.update(suite=args.suite, rubric=RUBRIC + scenario_run.SCENARIO_RUBRIC)
+        manifest.update(suite=args.suite, rules_version="ranking-v2", rubric=RUBRIC + scenario_run.SCENARIO_RUBRIC)
     with OpenAI(api_key=cfg.openai_api_key.get_secret_value(), base_url=cfg.openai_base_url or None,
                 timeout=120, max_retries=1) as client:
         records = batch(args.out, manifest, cases,

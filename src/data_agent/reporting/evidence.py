@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 class Report(BaseModel):
     question: str
+    probes: set[str] = Field(default_factory=set, exclude=True)
     failed_sql: set[str] = Field(default_factory=set, exclude=True)
     answer: str = ""
     evidence: dict[str, dict] = Field(default_factory=dict)

@@ -26,6 +26,24 @@ class ToolRegistry:
         """OpenAI Chat Completions tools parameter."""
         return [tool.schema() for tool in self._tools.values()]
 
+    @staticmethod
+    def for_turn(schemas, report):
+        """Derive visibility from this request, including restored trace entries."""
+        if report is None:
+            return schemas
+        sql_only = any(s["function"]["name"] == "submit_sql" for s in schemas)
+        done = {step["tool"] for step in report.trace if step["ok"]}
+        hidden = set()
+        if "query_sql" not in done:
+            hidden.update(("charts", "group_share", "calculate", "contribution"))
+        if "list_tables" in done or (sql_only and "get_schema" in done):
+            hidden.add("list_tables")
+        if sql_only and "lookup_term" in done:
+            hidden.add("lookup_term")
+        if len(report.probes) >= 3:
+            hidden.add("probe_values")
+        return [s for s in schemas if s["function"]["name"] not in hidden]
+
     def execute(self, name: str, arguments: dict | str) -> dict:
         tool = self._tools.get(name)
         if tool is None:
@@ -44,7 +62,7 @@ class ToolRegistry:
             arguments = args.model_dump()
             data = tool.handler(**arguments)
             report = current_report.get()
-            if report and name in ("query_sql", "calculate", "contribution", "time_range", "charts"):
+            if report and name in ("query_sql", "calculate", "group_share", "contribution", "time_range", "charts"):
                 key = report.record(name, data, arguments)
                 data = {**data, "evidence_id": key}
             return {"ok": True, "data": data}

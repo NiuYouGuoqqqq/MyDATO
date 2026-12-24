@@ -35,7 +35,11 @@ def test_sdk_multiple_tools_and_isolation():
         assert agent.run("有哪些表") == "有 orders"
         assert agent.run("统计最近的营收") == "请确认时间范围"
     request = create.call_args_list[1].kwargs
-    assert request["model"] == "test" and request["tools"] == agent.registry.schemas()
+    assert request["model"] == "test"
+    def names(i):
+        return {t["function"]["name"] for t in create.call_args_list[i].kwargs["tools"]}
+    assert "list_tables" in names(0) and names(1) == names(0) - {"list_tables"}
+    assert names(2) == names(0)
     messages = request["messages"]
     assert messages[2] == first.model_dump(exclude_none=True)
     assert [m["tool_call_id"] for m in messages[3:]] == ["a", "b"]
@@ -132,3 +136,86 @@ def test_graph_recovers_from_malformed_arguments():
     assert feedback["tool_call_id"] == "bad"
     assert json.loads(feedback["content"])["error"]["code"] == "invalid_arguments"
     executor.assert_not_called()
+
+
+def test_default_react_budget_reserves_round_100():
+    model = Mock()
+    model.chat.side_effect = [
+        Turn(tool_calls=[call(f"{i}-a"), call(f"{i}-b")]) for i in range(99)
+    ] + [Turn(content="完成")]
+    report = Agent(model, build_registry()).run_report("查看表")
+    assert (report.steps, report.tool_calls) == (100, 198)
+    assert model.chat.call_args_list[-2].args[1]
+    assert model.chat.call_args.args[1] == []
+    assert "工具全部关闭" in model.chat.call_args.args[0][0]["content"]
+
+
+def test_final_turn_reports_unfinished_items_without_claiming_completion():
+    model = Mock()
+    model.chat.side_effect = [
+        Turn(tool_calls=[call("a", "todoWrite", todos=[dict(description="统计金额", status="pending")])]),
+        Turn(content="当前没有金额证据。"),
+    ]
+    report = Agent(model, build_registry(), max_steps=2).run_report("查金额")
+    assert "未确认完成" in report.answer and "统计金额" in report.answer
+    assert report.tasks[0]["status"] == "pending"
+
+
+def test_probe_budget_distinct_calls_per_run():
+    model = Mock()
+    executor = Mock(return_value=QueryResult(columns=["candidate"], rows=[]))
+    agent = Agent(model, build_registry(executor))
+    batch = [call(str(i), "probe_values", table_name="orders", column="status", keyword=word)
+             for i, word in enumerate(["a", "a", "b", "c", "d"])]
+    model.chat.side_effect = [Turn(tool_calls=batch), Turn(content="确认口径"), Turn(content="新问题")]
+    report = agent.run_report("探查")
+    assert executor.call_count == 3
+    assert [x["error_code"] for x in report.trace] == [None, "duplicate_probe", None, None, "probe_limit"]
+    agent.run("再查")
+    assert ["probe_values" in {s["function"]["name"] for s in req.args[1]}
+            for req in model.chat.call_args_list] == [True, False, True]
+
+
+def test_historical_result_is_compact_and_preserves_ledger():
+    model = Mock()
+    rows = [{"region": "华东", "quantity": None}, {"region": "华北", "quantity": 0}] * 20
+    executor = Mock(return_value=QueryResult(columns=["region", "quantity"], rows=rows))
+    model.chat.side_effect = [
+        Turn(tool_calls=[call("q", "query_sql", sql="SELECT region, quantity FROM orders")]),
+        Turn(tool_calls=[call("t")]), Turn(content="完成")]
+    report = Agent(model, build_registry(executor)).run_report("查明细")
+    before = model.chat.call_args_list[1].args[0][3]
+    after = model.chat.call_args_list[2].args[0][3]
+    assert before["tool_call_id"] == after["tool_call_id"] == "q"
+    assert len(after["content"]) < len(before["content"])
+    data = json.loads(after["content"])["data"]
+    assert [dict(zip(data["columns"], row)) for row in data["rows"]] == rows
+    assert json.loads(before["content"])["data"]["rows"] == report.evidence["E1"]["data"]["rows"] == rows
+
+
+def test_probes_and_pending_batch_survive_pause():
+    from data_agent.agent.execution import Execution, Paused, execution
+
+    model = Mock()
+    executor = Mock(return_value=QueryResult(columns=["candidate"], rows=[]))
+    agent = Agent(model, build_registry(executor))
+    model.chat.side_effect = [
+        Turn(tool_calls=[call(str(i), "probe_values", table_name="orders", column="status", keyword=word)
+                         for i, word in enumerate(["a", "b", "c", "d"])]),
+        Turn(content="请确认取值")]
+    token = execution.set(Execution(lambda: executor.call_count == 2, None))
+    try:
+        with pytest.raises(Paused) as paused:
+            agent.run("查状态")
+    finally:
+        execution.reset(token)
+    snapshot = json.loads(json.dumps(paused.value.payload))
+    assert len(snapshot["report"]["probes"]) == 2
+    token = execution.set(Execution(lambda: False, snapshot))
+    try:
+        report = agent.run_report("查状态")
+    finally:
+        execution.reset(token)
+    assert executor.call_count == 3
+    assert report.trace[-1]["error_code"] == "probe_limit"
+    assert [step["call_id"] for step in report.trace] == ["0", "1", "2", "3"]

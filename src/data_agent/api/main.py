@@ -77,7 +77,7 @@ def create_app(agent: Agent | None = None, token: str | None = None, *, redis_cl
             for secret, user, scoped in users:
                 saver, memory = mysql_memory(scoped, model, user) or (None, None)
                 instance = Agent(ChatClient(client, model.data_agent_model), build_registry(settings=scoped),
-                                 max_steps=12, checkpointer=saver, long_term=memory)
+                                 checkpointer=saver, long_term=memory)
                 if not memory and user != "local":
                     instance.memory.scope = user
                 register(app, secret.get_secret_value(), instance, shared)

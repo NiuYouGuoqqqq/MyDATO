@@ -46,7 +46,7 @@ class FixtureModel:
 def evaluate(settings):
     if settings.database != "dataagent_demo":
         raise ValueError("此评测仅适用于 dataagent_demo 案例库")
-    report = Agent(FixtureModel(), build_registry(settings=settings), max_steps=12).run_report("营收评测")
+    report = Agent(FixtureModel(), build_registry(settings=settings)).run_report("营收评测")
     results = [e["data"] for e in report.evidence.values()]
     actual = [Decimal(r["rows"][0]["revenue"]) for r in results[:3]]
     actual.extend([Decimal(results[5]["value"]), Decimal(results[6]["delta"]), Decimal(results[6]["residual"])])

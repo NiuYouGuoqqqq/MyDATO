@@ -31,6 +31,12 @@ class Calculation(ToolArgs):
     other: str = Field(description="分母或基准值，格式 E2.列名；加权平均为同表权重列")
 
 
+class GroupShare(ToolArgs):
+    source: str = Field(description="完整分组查询证据编号，如 E2")
+    dimension: str = Field(description="分组维度列名")
+    measure: str = Field(description="可加的 SUM 或 COUNT 结果列名")
+
+
 class Breakdown(ToolArgs):
     baseline: str = Field(description="基期查询证据编号，如 E1")
     current: str = Field(description="本期查询证据编号，如 E2")
@@ -117,6 +123,16 @@ def grouped(records, dimension, measure):
     return result
 
 
+def group_share(source, dimension, measure):
+    values = grouped(rows(source, measure), dimension, measure)
+    if any(value < 0 for value in values.values()):
+        raise ToolError("invalid_number", "构成占比要求分组值非负")
+    total = sum(values.values())
+    return {"source": source, "total": rounded(total), "unit": "%",
+            "parts": [{"name": name, "percent": rounded(divide(value, total) * 100)}
+                      for name, value in values.items()]}
+
+
 def contribution(baseline, current, mode, first, second):
     measure = second if mode == "additive" else None
     before, after = rows(baseline, measure), rows(current, measure)
@@ -147,5 +163,6 @@ def contribution(baseline, current, mode, first, second):
 def register_analysis(registry):
     registry.register(Tool("charts", "基于本轮查询证据指定网页折线、柱状、饼图或散点图", ChartArgs, charts))
     registry.register(Tool("time_range", "解析自然周期，返回左闭右开日期", PeriodArgs, time_range))
-    registry.register(Tool("calculate", "根据查询证据计算差值、增长率、占比、比值或加权平均", Calculation, calculate))
+    registry.register(Tool("group_share", "对完整、互斥的多行分组汇总计算各组百分比，自动求总额", GroupShare, group_share))
+    registry.register(Tool("calculate", "根据查询证据计算差值、增长率、单行占比、比值或加权平均", Calculation, calculate))
     registry.register(Tool("contribution", "基于两期完整查询做加法维度、乘法或比值因子分解", Breakdown, contribution))

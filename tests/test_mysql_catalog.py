@@ -32,6 +32,7 @@ def test_shared_catalog(metadata):
     ]
     registry = build_registry(settings=config)
     assert registry.execute("list_tables", {})["data"]["tables"] == ["items", "sales"]
+    assert registry.execute("get_schema", {})["data"]["index"] == {"sales": ["id", "item_id"], "items": ["id"]}
     table = registry.execute("describe_table", {"table_name": "sales"})["data"]
     assert table["fields"]["id"] == dict(type="int", primary_key=True, nullable=False, comment="字段注释")
     assert table["columns"] == ["id", "item_id"]

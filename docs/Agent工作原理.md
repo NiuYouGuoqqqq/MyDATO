@@ -6,24 +6,25 @@
 
 ## 一次提问如何执行
 
-[运行时](../src/data_agent/agent/runtime.py) 使用 LangGraph 编排规划、模型请求和工具调用。
+[运行时](../src/data_agent/agent/runtime.py) 使用 LangGraph 实现单 Agent 工具循环。
 
 ```mermaid
 flowchart LR
-    START --> planner
-    planner -->|简单问题或计划已生成| model
-    planner -->|需要澄清| END
-    model -->|尚有任务未完成，提醒一次| model
-    model -->|有工具请求且预算充足| tools
-    tools -->|返回每个调用的结果| model
-    model -->|有最终回答| END
+    START --> agent
+    agent -->|选择 todoWrite、查询或分析工具| tools
+    tools -->|返回工具结果| agent
+    tools -->|BIRD 单独提交 SQL 成功| finish
+    agent -->|清单未完成时提醒一次| agent
+    agent -->|回答或澄清| finish --> END
 ```
 
-- Agent 初始化时编译一次图，每次 run 通过 graph.invoke 创建独立任务。AgentState 保存消息、查询任务、模型轮数、已用调用 ID 和 SQL 拒绝次数。RunContext 携带本次请求的工具定义与 trace 回调。
-- model 节点复用 ChatClient。在执行整批工具前检查预算与重复 ID。tools 节点通过 ToolRegistry 顺序分发，保留原始参数字符串，让校验失败信息可以交回模型。节点只返回新增消息，LangGraph 用 operator.add 追加到历史。
-- 系统提示词和统一 Skill 仍在每次提问时放入首条消息。会话层使用独立的 LangGraph Checkpointer。调试时可在 _call_model、route_after_model、_execute_tools 设置断点，或通过 agent.graph.get_graph().draw_mermaid() 查看编译后的图。
+- 业务问答的每轮请求使用同一份系统指令。Agent 根据问题和工具结果决定下一步。finish 是输出前的暂停检查点。
+- AgentState 保存消息、模型轮数、已用调用 ID、SQL 拒绝次数和批次内已返回的工具结果。Report 保存本轮任务清单和证据，暂停时两者一起保存。
+- 可在 `_agent` 和 `_execute_tools` 设置断点，或用 `agent.graph.get_graph().draw_mermaid()` 查看图。
 
-[主循环](../src/data_agent/agent/runtime.py) 默认每个问题最多请求模型 8 轮、调用工具 16 次，最后一轮须给出回答。单轮可请求多个工具，顺序执行并按调用 ID 回传。SQL 校验失败后可修正 3 次，可修复的数据库错误也会交回模型，权限错误终止当前问题。模型请求超时配置为 45 秒，SDK 最多重试 1 次。命令行和 API 将模型预算设为 12 轮，工具仍为 16 次。
+[主循环](../src/data_agent/agent/runtime.py) 在 API、命令行和业务评测中默认每次提问最多调用模型 100 轮。前 99 轮可请求多个工具，顺序执行，默认不设工具总次数上限。第 98、99 轮提醒收尾，第 100 轮关闭工具，仅根据已有证据回答。可用 max_steps 和 max_calls 显式缩小预算，达到显式调用上限时整批拒绝。BIRD 沿用相同的默认轮数。
+
+SQL 校验或可修复的执行错误允许首次失败后再修正 3 次，连续第 4 次失败终止，成功的 query_sql 重置计数。权限错误等不可恢复异常会立即中止。模型提前作答或异常终止时不会继续空跑。
 
 ### 分解复杂问题
 
@@ -38,19 +39,35 @@ flowchart LR
 /tasks
 ```
 
-[Planner](../src/data_agent/agent/planner.py) 根据本轮问题的关键词识别多指标、趋势、对比与先后步骤。简单问题不增加模型请求。输入 /plan 加问题可强制进入规划。规划调用只提供 create_plan 结构定义，目标明确时生成 1 到 5 个查询任务，存在歧义时可返回澄清问题。规划消耗一次模型预算，默认总上限仍为 8 轮模型请求、16 次业务工具请求。
+[数据分析 Skill](../src/data_agent/skills/data-analysis/SKILL.md) 指导 Agent 在复杂问题中先调用 [todoWrite](../src/data_agent/tools/todo.py)。简单问题可以跳过。/plan 是给模型的提示，是否调用由模型决定。每次更新都占用工具预算。
 
-[运行时](../src/data_agent/agent/runtime.py) 在计划模式下为 query_sql 增加 task_id 参数，分发前移除该字段。任务按顺序从 1 编号，依赖只能引用前序编号。独立任务可以同轮提交，仍按顺序执行。有依赖的任务须等上轮结果。0 表示辅助查询。没有任务计划时仍使用原来的工具参数。
-
-- 终端实时显示待处理、执行中、已完成、失败。SQL 校验失败后可用同一任务编号和新的调用 ID 修正。执行成功仅证明关联查询运行成功，不保证业务语义正确。
-- 模型提前提交报告时，预算允许则提醒一次。仍有遗漏时终止并列出未完成项。规划失败、执行异常和预算不足不会作为成功问答写入历史。
+- 每次提交完整的 todos 列表。任务按位置从 1 编号，最多一项执行中。依赖只能引用前序编号，开始或完成时检查依赖状态。
+- 查询工具参数保持固定。任务完成后由 Agent 更新清单，引用本轮证据编号。工具只校验证据存在，业务结论仍需核对。失败项须填写原因。
+- 清单未完成就提交报告时提醒一次，常规轮次重复提前结束会报错。最后一轮只允许回答，未确认项会保留原状态并随回答列出。遇到原始 DSML 标记时不执行文本，重复出现或最终轮异常会报错。
 - /tasks 展示本会话最近一次成功返回的提问所对应的任务快照。简单问题和澄清会清空快照。命名会话重启后可恢复快照，/clear 会一并清除。失败轮次通过终端查看，网页任务的暂停和恢复见[服务与配置](服务与配置.md#runs)。
+
+### 工具调用与上下文开销
+
+- 每轮由 Tool Registry 根据本次提问的成功记录筛选工具。业务查询取得证据后开放图表和计算工具，取过表清单后隐藏 list_tables。新提问重置，暂停恢复沿用原记录。权限仍由数据库执行层校验。
+- `get_schema({})` 在 MySQL 下只返回授权表及列名索引。指定 `table_names` 获取相关表的类型、注释和主外键。已知表名可直接指定。
+- Skill 要求将无依赖的调用放入同一轮。后端按顺序执行，每次调用仍单独计数并保留暂停边界。依赖查询结果的计算留到下一轮。
+- 每个业务问题最多执行三次不同的字段探查。重复条件直接提示复用结果。已用预算写入暂停快照，新的提问独立计数。
+- 仅压缩发给模型的历史工具消息。相同的大段结果引用后一次调用，规则一致的多行数据按 columns 顺序编码。最新一批消息、错误信息、原始证据和快照保持完整。
+- BIRD 可单独调用 submit_sql。SQL 执行成功直接结束并复用结果评分，失败回到模型修正。业务问答继续使用 query_sql 取得证据并撰写报告，避免提前结束图表和分析任务。
 
 ### 加载分析指令
 
-[分析 Skill](../src/data_agent/skills/data-analysis/SKILL.md) 定义查数、核对口径和生成报告的步骤。
+线上问答、业务评测和 BIRD 增强组共用一个 [LangGraph Agent](../src/data_agent/agent/runtime.py) 和一份[数据分析 Skill](../src/data_agent/skills/data-analysis/SKILL.md)。后端选择运行配置和注册工具。模型根据当前指令发起调用，执行结果作为工具消息返回，直到模型生成回答或达到预算。
 
-[提示词模块](../src/data_agent/agent/prompts.py) 在导入时读取包内资源，校验名称并去掉 YAML 元数据，将正文与全局安全规则组成一条系统消息。每个问题构建一次系统消息，随后接入最近的历史问答。修改运行版后需重启进程。没有额外的 Skill 选择或加载请求。
+| 入口 | 工具与数据源 | 执行与输出 |
+|---|---|---|
+| Web 与业务评测 | 授权范围内的 MySQL 工具 | 按需规划，支持会话，输出分析报告 |
+| BIRD baseline | 原始 SQLite DDL、问题和 Evidence，无工具 | 单轮模型直接生成 SQL |
+| BIRD agent | [SQLite 适配器](../src/data_agent/evaluation/sqlite_agent.py) 提供 list_tables、get_schema、lookup_term、probe、verify 和 submit_sql | 首轮只传问题，通过工具读取 M-Schema 和本题 Evidence 词典，最终输出 SQL |
+
+运行配置由后端创建。BIRD 不注册 todoWrite，关闭记忆，每题独立绑定只读连接，评分器单独执行标准 SQL。业务权限仍由 MySQL 执行层控制。
+
+[提示词模块](../src/data_agent/agent/prompts.py) 在启动时校验章节标记并缓存组合后的指令。业务问答使用统一的业务章节，最后一轮切换到只含基本约束和报告要求的指令。BIRD Agent 使用同一 Skill 的 SQL 章节和 SQLite 专用输出约束。修改 Skill 后重启进程。
 
 运行 `.venv/bin/python manual_query.py --mysql --agent`，可用“2026 年第一季度各区域的已支付金额从高到低是多少？”检查工具调用和结果。Skill 指导模型选择流程，实际权限、SQL 校验和调用次数限制仍由代码执行。离线 `--demo` 使用固定决策，无法检验真实模型是否遵循指令。
 
@@ -107,6 +124,7 @@ execute 接受字典或 JSON 字符串，成功返回 ok 和 data，失败返回
 - 每轮查询和分析证据从 E1 开始编号。查询保留提交 SQL 和实际 SQL。执行时多取一行检测截断，额外行不进入结果。空结果、NULL、截断、未知引用及部分未匹配数字会产生提示。数字匹配仅供复核，无法保证结论正确。
 - 同轮重复失败 SQL 会被拦截。字段或表不存在时刷新目录并让模型修正。MySQL 连接丢失时重试一次。
 - time_range 返回左闭右开的日期范围，最近 N 个月包括当月。calculate 根据本轮查询列计算差值、增长率、占比、比值和加权平均。
+- group_share 基于完整、互斥、非负的分组求和或计数结果计算各组百分比，拒绝截断、分页和零总额。
 - contribution 支持分组加法及双因子乘法、比值拆解。加法按缺失分组为零处理，拒绝截断、分页和去重计数。调用方仍须核对两期统计范围和可加性。贡献值不能证明因果关系。
 - 使用 Agent.run_report 获取 Report，调用 markdown() 或 model_dump(mode="json") 输出。Agent.run 保留纯文本返回方式。
 

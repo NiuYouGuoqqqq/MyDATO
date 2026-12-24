@@ -33,7 +33,8 @@ class ChatClient:
     def chat(self, messages: list[dict], tools: list[dict]) -> Turn:
         try:
             response = self.client.chat.completions.create(
-                model=self.model, messages=messages, tools=tools, tool_choice="auto"
+                model=self.model, messages=messages,
+                **({"tools": tools, "tool_choice": "auto"} if tools else {})
             )
         except OpenAIError as exc:
             raise ModelError(f"模型请求失败（{type(exc).__name__}），请检查配置或网络") from exc

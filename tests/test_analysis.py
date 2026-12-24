@@ -151,3 +151,21 @@ def test_sql_preview():
         result = read_result(db.cursor(), sql, checked, limit)
     assert result.rows == [{"id": 1}] and result.truncated
     assert result.executed_sql.endswith("LIMIT 2")
+
+
+def test_group_share_requires_complete_additive_groups(ledger):
+    registry = build_registry()
+    data = dict(rows=[dict(area="华东", amount=1), dict(area="华北", amount=3)],
+                submitted_sql="SELECT area, SUM(amount) AS amount FROM orders GROUP BY area")
+    key = ledger.record("query_sql", data, {})
+    args = dict(source=key, dimension="area", measure="amount")
+    result = registry.execute("group_share", args)["data"]
+    assert [p["percent"] for p in result["parts"]] == ["25.00", "75.00"]
+    assert ledger.evidence[result["evidence_id"]]["tool"] == "group_share"
+    data["truncated"] = True
+    assert not registry.execute("group_share", args)["ok"]
+    data["truncated"] = False
+    data["rows"] = [dict(area="华东", amount=0)]
+    assert registry.execute("group_share", args)["error"]["code"] == "zero_denominator"
+    data["submitted_sql"] = "SELECT area, AVG(amount) AS amount FROM orders GROUP BY area"
+    assert registry.execute("group_share", args)["error"]["code"] == "invalid_evidence"

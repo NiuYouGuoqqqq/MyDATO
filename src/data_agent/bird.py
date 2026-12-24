@@ -37,7 +37,7 @@ def connect(path):
     return db
 
 
-def query(db, sql, timeout):
+def query(db, sql, timeout, *, ordered=False):
     allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
                sqlite3.SQLITE_RECURSIVE}
     def authorize(op, a, b, source, trigger):
@@ -50,10 +50,15 @@ def query(db, sql, timeout):
         cur = db.execute(sql)
         if not cur.description:
             raise sqlite3.OperationalError("Expected a query")
-        return set(cur)
+        return list(cur) if ordered else set(cur)
     finally:
         db.set_progress_handler(None, 0)
         db.set_authorizer(None)
+
+
+def ddl(db):
+    return "\n".join(x[0] for x in db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"))
 
 
 def prompt(row, schema):
@@ -95,8 +100,7 @@ def main():
     schemas = {}
     for name, path in paths.items():
         with closing(connect(path)) as db:
-            schemas[name] = "\n".join(x[0] for x in db.execute(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"))
+            schemas[name] = ddl(db)
     if args.check:
         for row in cases:
             with closing(connect(paths[row["db_id"]])) as db:

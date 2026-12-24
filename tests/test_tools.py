@@ -14,7 +14,7 @@ def test_schemas():
     schemas = build_registry().schemas()
     assert all(item["type"] == "function" for item in schemas)
     params = {item["function"]["name"]: item["function"]["parameters"] for item in schemas}
-    assert set(params) == {"get_schema", "lookup_term", "probe_values", "list_tables", "describe_table", "get_metric", "query_sql", "time_range", "calculate", "contribution", "charts"}
+    assert set(params) == {"todoWrite", "get_schema", "lookup_term", "probe_values", "list_tables", "describe_table", "get_metric", "query_sql", "time_range", "calculate", "group_share", "contribution", "charts"}
     assert all(p["additionalProperties"] is False for p in params.values())
     assert params["query_sql"]["required"] == ["sql"]
     assert params["list_tables"]["properties"] == {}

@@ -32,7 +32,7 @@ class TableArgs(ToolArgs):
 
 
 class SchemaArgs(ToolArgs):
-    table_names: list[str] = Field(min_length=1, max_length=10, description="需要查看的授权表名列表")
+    table_names: list[str] | None = Field(default=None, min_length=1, max_length=10, description="省略时仅返回授权表和字段索引")
 
 
 class TermArgs(ToolArgs):
@@ -80,7 +80,10 @@ def build_registry(executor: Callable[[str], QueryResult] | None = None, *,
                         "foreign_keys": table.foreign_keys}
         raise ToolError("unknown_table", "表不可用，请调用 list_tables 查看允许访问的表")
 
-    def get_schema(table_names):
+    def get_schema(table_names=None):
+        if table_names is None:
+            columns = settings.catalog.get().columns if settings else TABLES
+            return {"index": {table: sorted(fields) for table, fields in columns.items()}}
         tables = [describe_table(name) for name in dict.fromkeys(table_names)]
         return {"schema": render_schema(settings.database if settings else "sample", tables)}
 
@@ -97,6 +100,13 @@ def build_registry(executor: Callable[[str], QueryResult] | None = None, *,
             sql = probe_sql(table_name, column, keyword, columns)
         except SQLValidationError as exc:
             raise ToolError("invalid_probe", str(exc)) from exc
+        report = current_report.get()
+        if report is not None:
+            if sql in report.probes:
+                raise ToolError("duplicate_probe", "本轮已探查该条件，请复用结果")
+            if len(report.probes) >= 3:
+                raise ToolError("probe_limit", "探查已达三次，请根据已有结果判断或澄清")
+            report.probes.add(sql)
         return candidates(query_sql(sql))
 
     def get_metric(metric_name: str) -> dict:
@@ -136,7 +146,10 @@ def build_registry(executor: Callable[[str], QueryResult] | None = None, *,
 
     from data_agent.analysis.tools import register_analysis
 
+    from .todo import TODO_WRITE
+
     registry = ToolRegistry()
+    registry.register(TODO_WRITE)
     registry.register(Tool("list_tables", "列出允许查询的业务表", ToolArgs, list_tables))
     registry.register(Tool("describe_table", "查看允许查询的字段及可用的类型、主键、注释和外键信息", TableArgs, describe_table))
     registry.register(Tool("get_metric", "获取指标定义、聚合表达式、时间字段和过滤条件", MetricArgs, get_metric))

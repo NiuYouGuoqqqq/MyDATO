@@ -86,7 +86,7 @@ def agent_console(db=None, settings=None, *, session=None, user="local"):
     from data_agent.agent.mysql_memory import mysql_memory, session_key
     from openai import OpenAI
     from data_agent.agent.runtime import Agent, AgentError
-    from data_agent.agent.planner import Task, format_task
+    from data_agent.tools.todo import format_task
     from data_agent.llm.client import ChatClient, ModelError
 
     from pydantic import ValidationError
@@ -98,7 +98,7 @@ def agent_console(db=None, settings=None, *, session=None, user="local"):
         raise SystemExit(f"请在项目根目录 .env 或环境变量中检查 {fields}") from None
     model = config.data_agent_model
     print("问题、历史问答和工具结果将发送给配置的模型服务。")
-    print("/plan 问题 强制规划，/tasks 查看最近成功返回的任务清单")
+    print("/plan 问题 提示模型先建清单，/tasks 查看最近成功返回的任务清单")
     print("/history 最近问答，/summary 早期摘要，/clear 清空当前会话，q 退出")
     print("/remember 名称=内容 保存偏好，/memories 查看长期记忆，/forget 键名 删除，/forget-all 清空长期记忆")
     print("相关偏好和历史查询方法会作为参考发送给模型。")
@@ -132,7 +132,7 @@ def agent_console(db=None, settings=None, *, session=None, user="local"):
                                            base_url=config.openai_base_url or None,
                                            timeout=45, max_retries=1))
         agent = Agent(ChatClient(client, model), make_registry(db, settings),
-                      checkpointer=saver, long_term=memory, max_steps=12)
+                      checkpointer=saver, long_term=memory)
         while True:
             try:
                 question = input("Agent> ").strip()
@@ -146,7 +146,7 @@ def agent_console(db=None, settings=None, *, session=None, user="local"):
                     if not tasks:
                         print("上一次完成的提问没有任务计划")
                     for task in tasks:
-                        print(format_task(Task.model_validate(task)))
+                        print(format_task(task))
                 elif question == "/plan":
                     print("用法 /plan 按地区和品类分别统计营收")
                 elif question == "/summary":
@@ -193,37 +193,41 @@ def demo(db, *, planned=False):
 
     class ScriptedModel:
         def chat(self, messages, tools):
-            if tools[0]["function"]["name"] == "create_plan":
-                goals = [{"description": "统计已支付总金额"},
-                         {"description": "按支付时间列出已支付订单明细", "depends_on": [1]}]
-                fn = Function(name="create_plan", arguments=json.dumps({"tasks": goals}))
-                return Turn(tool_calls=[ToolCall(id="plan", function=fn)])
+            results = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+            index = len(results)
+            if results and not results[-1]["ok"]:
+                return Turn(content=results[-1]["error"]["message"])
             actions = [
                 ("list_tables", {}),
                 ("describe_table", {"table_name": "orders"}),
                 ("get_metric", {"metric_name": "revenue"}),
             ]
-            index = len([m for m in messages if m["role"] == "tool"])
-            if index:
-                result = json.loads(messages[-1]["content"])
-                if not result["ok"]:
-                    return Turn(content=result["error"]["message"])
-                data = result["data"]
-            if index == 3:
+            if planned:
+                first = {"description": "统计已支付总金额", "status": "in_progress"}
+                second = {"description": "按支付时间列出明细", "status": "pending", "depends_on": [1]}
+                actions.insert(0, ("todoWrite", {"todos": [first, second]}))
+            if index < len(actions):
+                name, args = actions[index]
+            elif index == len(actions):
+                data = results[-1]["data"]
                 sql = f"SELECT {data['expression']} AS revenue FROM {data['table']} WHERE {data['filter']}"
                 name, args = "query_sql", {"sql": sql}
-                if planned:
-                    args["task_id"] = 1
-            elif planned and index == 4:
-                name = "query_sql"
-                args = {"task_id": 2, "sql": "SELECT id, amount FROM orders WHERE status='paid' ORDER BY paid_at, id LIMIT 20"}
-            elif planned and index == 5:
-                total = json.loads(messages[-3]["content"])["data"]["rows"][0]["revenue"]
-                return Turn(content=f"已支付总金额 {total}，明细 {data['rows']}")
-            elif index == 4:
-                return Turn(content=f"已支付订单总金额为 {data['rows'][0]['revenue']}。")
             else:
-                name, args = actions[index]
+                total = results[len(actions)]["data"]["rows"][0]["revenue"]
+                if not planned:
+                    return Turn(content=f"已支付订单总金额为 {total}。")
+                first.update(status="completed", evidence_ids=["E1"])
+                if index == 5:
+                    second.update(status="in_progress")
+                    name, args = "todoWrite", {"todos": [first, second]}
+                elif index == 6:
+                    name = "query_sql"
+                    args = {"sql": "SELECT id, amount FROM orders WHERE status='paid' ORDER BY paid_at, id LIMIT 20"}
+                elif index == 7:
+                    second.update(status="completed", evidence_ids=["E2"])
+                    name, args = "todoWrite", {"todos": [first, second]}
+                else:
+                    return Turn(content=f"已支付总金额 {total}，明细 {results[6]['data']['rows']}")
             function = Function(name=name, arguments=json.dumps(args))
             return Turn(tool_calls=[ToolCall(id=f"demo_{index}", function=function)])
 
