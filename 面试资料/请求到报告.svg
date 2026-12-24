@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1450" viewBox="0 0 1200 1450"><title>数据分析 Agent 从请求到报告</title><rect width="1200" height="1450" fill="#f4f7fa"/><style>text{font-family:"PingFang SC","Microsoft YaHei",sans-serif}</style>
+<rect x="0" y="0" width="1200" height="158" rx="0" fill="#102c46"/>
+<text x="44" y="42" fill="#86ded3" font-size="19" font-weight="600">MYDATO     /     WEB 流式请求                                      业务评测  120 · 第 1 轮</text>
+<text x="44" y="95" fill="white" font-size="40" font-weight="700">一次请求如何变成一份分析报告？</text>
+<text x="45" y="134" fill="#e1edf5" font-size="23" font-weight="500">用户提问    “按地区展示 2026 年第一季度实付营收，画柱状图。”</text>
+<rect x="40" y="181" width="1120" height="102" rx="15" fill="white"/>
+<text x="63" y="220" fill="#102c46" font-size="25" font-weight="700">01    接收请求</text>
+<text x="282" y="220" fill="#102c46" font-size="22" font-weight="500">POST /agent/runs   →   FastAPI 鉴权   →   获取会话锁   →   启动后台线程</text>
+<text x="282" y="257" fill="#425971" font-size="21" font-weight="500">页面拿到 run_id 后订阅事件流。后台执行与浏览器连接分开。</text>
+<path d="M415 286v18m-6 -6 6 6 6 -6" stroke="#658598" stroke-width="3" fill="none"/>
+<rect x="40" y="310" width="752" height="97" rx="15" fill="#e0eaf6"/>
+<text x="62" y="347" fill="#102c46" font-size="25" font-weight="700">02    组装本轮上下文</text>
+<text x="62" y="383" fill="#102c46" font-size="21" font-weight="500">Skill 指令  +  会话历史与摘要  +  可选长期记忆  +  当前问题</text>
+<path d="M415 411v18m-6 -6 6 6 6 -6" stroke="#658598" stroke-width="3" fill="none"/>
+<rect x="40" y="436" width="752" height="763" rx="15" fill="white"/>
+<text x="63" y="478" fill="#006d64" font-size="26" font-weight="700">03    LangGraph 执行循环</text>
+<text x="64" y="517" fill="#102c46" font-size="22" font-weight="600">模型选择工具   →   按序执行   →   写回结果   →   模型再决策</text>
+<text x="64" y="549" fill="#425971" font-size="19" font-weight="500">每行代表一轮模型决策。同一行的多个调用由模型一次提出。</text>
+<rect x="61" y="570" width="710" height="91" rx="10" fill="#edf8f5"/>
+<text x="78" y="607" fill="#006d64" font-size="21" font-weight="700">01</text>
+<text x="126" y="607" fill="#102c46" font-size="23" font-weight="650">todoWrite   →   get_metric   →   get_schema</text>
+<text x="78" y="641" fill="#425971" font-size="19" font-weight="500">建立任务清单，读取营收口径，获取授权表列索引。</text>
+<rect x="61" y="673" width="710" height="91" rx="10" fill="#edf8f5"/>
+<text x="78" y="710" fill="#006d64" font-size="21" font-weight="700">02</text>
+<text x="126" y="710" fill="#102c46" font-size="23" font-weight="650">time_range   →   get_schema(orders)</text>
+<text x="78" y="744" fill="#425971" font-size="19" font-weight="500">解析一季度日期区间（E1），再读取订单表详细结构。</text>
+<rect x="61" y="776" width="710" height="91" rx="10" fill="#fff1d9"/>
+<text x="78" y="813" fill="#006d64" font-size="21" font-weight="700">03</text>
+<text x="126" y="813" fill="#102c46" font-size="23" font-weight="650">query_sql</text>
+<text x="78" y="847" fill="#425971" font-size="19" font-weight="500">按地区汇总已支付订单金额，返回四行结果（E2）。</text>
+<rect x="61" y="879" width="710" height="91" rx="10" fill="#edf8f5"/>
+<text x="78" y="916" fill="#006d64" font-size="21" font-weight="700">04</text>
+<text x="126" y="916" fill="#102c46" font-size="23" font-weight="650">group_share   →   charts</text>
+<text x="78" y="950" fill="#425971" font-size="19" font-weight="500">都引用 E2。分别计算各地区占比（E3）和生成柱状图配置（E4）。</text>
+<rect x="61" y="982" width="710" height="91" rx="10" fill="#edf8f5"/>
+<text x="78" y="1019" fill="#006d64" font-size="21" font-weight="700">05</text>
+<text x="126" y="1019" fill="#102c46" font-size="23" font-weight="650">todoWrite</text>
+<text x="78" y="1053" fill="#425971" font-size="19" font-weight="500">引用 E1 至 E4，将清单中的三项任务标记为已完成。</text>
+<rect x="61" y="1085" width="710" height="91" rx="10" fill="#edf8f5"/>
+<text x="78" y="1122" fill="#006d64" font-size="21" font-weight="700">06</text>
+<text x="126" y="1122" fill="#102c46" font-size="23" font-weight="650">模型生成最终回答   →   finish</text>
+<text x="78" y="1156" fill="#425971" font-size="19" font-weight="500">本轮没有工具调用，模型结合证据撰写结论，执行图结束。</text>
+<rect x="813" y="310" width="347" height="369" rx="15" fill="#e1f1ee"/>
+<text x="834" y="349" fill="#006d64" font-size="22" font-weight="700">本例未调用的 6 个工具</text>
+<text x="834" y="397" fill="#102c46" font-size="19" font-weight="650">list_tables</text>
+<text x="1001" y="397" fill="#425971" font-size="18" font-weight="500">发现可查表</text>
+<text x="834" y="439" fill="#102c46" font-size="19" font-weight="650">describe_table</text>
+<text x="1001" y="439" fill="#425971" font-size="18" font-weight="500">单表详情</text>
+<text x="834" y="481" fill="#102c46" font-size="19" font-weight="650">lookup_term</text>
+<text x="1001" y="481" fill="#425971" font-size="18" font-weight="500">术语匹配</text>
+<text x="834" y="523" fill="#102c46" font-size="19" font-weight="650">probe_values</text>
+<text x="1001" y="523" fill="#425971" font-size="18" font-weight="500">探查候选值</text>
+<text x="834" y="565" fill="#102c46" font-size="19" font-weight="650">calculate</text>
+<text x="1001" y="565" fill="#425971" font-size="18" font-weight="500">增长率等计算</text>
+<text x="834" y="607" fill="#102c46" font-size="19" font-weight="650">contribution</text>
+<text x="1001" y="607" fill="#425971" font-size="18" font-weight="500">两期变化归因</text>
+<text x="834" y="651" fill="#006d64" font-size="19" font-weight="500">按问题选择，无需全部调用。</text>
+<rect x="813" y="700" width="347" height="249" rx="15" fill="#fff1d9"/>
+<text x="834" y="738" fill="#865413" font-size="22" font-weight="700">query_sql 内部路径</text>
+<text x="834" y="780" fill="#102c46" font-size="19" font-weight="500">①  校验指标口径与时间范围</text>
+<text x="834" y="816" fill="#102c46" font-size="19" font-weight="500">②  SQLGlot 解析与列校验</text>
+<text x="834" y="852" fill="#102c46" font-size="19" font-weight="500">③  RBAC 模式下改写物理表</text>
+<text x="834" y="888" fill="#102c46" font-size="19" font-weight="500">④  MySQL 执行只读查询</text>
+<text x="834" y="924" fill="#102c46" font-size="19" font-weight="500">⑤  记录结果与证据编号</text>
+<rect x="813" y="970" width="347" height="229" rx="15" fill="#e0eaf6"/>
+<text x="834" y="1009" fill="#102c46" font-size="22" font-weight="700">执行期间持续推送</text>
+<text x="834" y="1047" fill="#425971" font-size="19" font-weight="500">后台线程写 Redis Streams</text>
+<text x="834" y="1079" fill="#425971" font-size="19" font-weight="500">↓   start / progress / …</text>
+<text x="834" y="1111" fill="#425971" font-size="19" font-weight="500">FastAPI 按游标读取事件</text>
+<text x="834" y="1143" fill="#425971" font-size="19" font-weight="500">↓   SSE 推送给页面</text>
+<text x="834" y="1175" fill="#425971" font-size="19" font-weight="500">断线后从上次事件 ID 补读</text>
+<path d="M415 1203v18m-6 -6 6 6 6 -6" stroke="#658598" stroke-width="3" fill="none"/>
+<rect x="40" y="1228" width="1120" height="140" rx="15" fill="#102c46"/>
+<text x="63" y="1270" fill="white" font-size="25" font-weight="700">04    交付报告</text>
+<text x="278" y="1270" fill="#d4e9f5" font-size="22" font-weight="500">检查证据引用与数字，记录警告   →   report   →   done   →   页面渲染</text>
+<text x="63" y="1325" fill="#86ded3" font-size="28" font-weight="700">合计 35,750 元</text>
+<text x="278" y="1325" fill="white" font-size="22" font-weight="500">华东 13,000     华北 12,500     华南 6,000     西南 4,250     ＋ 地区柱状图</text>
+<text x="43" y="1414" fill="#425971" font-size="19" font-weight="500">读图提示    外层展示 Web 服务代码路径，中间六轮来自评测 Trace。简单问题可以跳过规划、占比和绘图。</text>
+</svg>
