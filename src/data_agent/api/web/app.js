@@ -290,9 +290,9 @@ async function follow(turn,resume=false){
         }
         if(!turn.done){
           const state=await requestRun(path)
-          if(state.status==='paused'){
+          if(state.status==='paused'||state.status==='interrupted'){
             turn.paused=true
-            turn.error='已暂停，执行进度已保存。'
+            turn.error=state.status==='paused'?'已暂停，执行进度已保存。':'执行节点已离线，可尝试从最近的检查点继续。'
             return
           }
           throw Error('事件连接中断')

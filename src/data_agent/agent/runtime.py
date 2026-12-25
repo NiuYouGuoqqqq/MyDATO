@@ -1,6 +1,7 @@
 """LangGraph orchestration using the project's Chat Completions message format."""
 import json
 import operator
+from contextvars import Context
 from time import perf_counter
 
 import logging
@@ -11,13 +12,14 @@ from typing import Annotated, Literal, NotRequired, Protocol, TypedDict
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
+from langgraph.types import Command
 
 from data_agent.llm.client import ModelError, Turn
 from data_agent.reporting.evidence import Report, current_report
 from data_agent.tools import ToolRegistry
 from data_agent.tools.todo import format_task
 from .context import model_messages
-from .execution import boundary, execution
+from .execution import RunInterrupted, execution
 from .memory import ConversationMemory
 from .long_term import LongTermMemory
 from .prompts import FINAL_PROMPT, SYSTEM_PROMPT
@@ -38,7 +40,9 @@ class AgentState(TypedDict):
     seen: set[str]
     rejected: int
     reminded: bool
-    partial_replies: NotRequired[list[dict]]
+    pending: list[dict]
+    initial_count: int
+    report: NotRequired[dict]
 
 
 @dataclass(frozen=True)
@@ -64,7 +68,9 @@ def route_after_agent(state: AgentState) -> Literal["tools", "finish", "retry"]:
     return "tools" if state["messages"][-1].get("tool_calls") else "finish"
 
 
-def route_after_tools(state: AgentState) -> Literal["finish", "agent"]:
+def route_after_tools(state: AgentState) -> Literal["finish", "agent", "tools"]:
+    if state["pending"]:
+        return "tools"
     return "finish" if state["messages"][-1]["role"] == "assistant" else "agent"
 
 
@@ -84,24 +90,16 @@ class Agent:
         self.max_calls = max_calls
 
         builder = StateGraph(AgentState, context_schema=RunContext)
-        builder.add_node("agent", self._agent)
-        builder.add_node("tools", self._execute_tools)
-        builder.add_node("finish", lambda state: boundary("finish", state) or {})
-
-        def entry(state):
-            active = execution.get()
-            node = active.snapshot["node"] if active and active.snapshot else "agent"
-            return "agent" if node in ("planner", "model") else node
-
-        builder.add_conditional_edges(START, entry, ["agent", "tools", "finish"])
+        builder.add_node("agent", self._node("agent", self._agent))
+        builder.add_node("tools", self._node("tools", self._execute_tool))
+        builder.add_node("finish", self._node("finish", lambda state, runtime: {}))
+        builder.add_edge(START, "agent")
         builder.add_conditional_edges("agent", route_after_agent,
                                       {"tools": "tools", "finish": "finish", "retry": "agent"})
-        if profile.final_tool:
-            builder.add_conditional_edges("tools", route_after_tools, ["finish", "agent"])
-        else:
-            builder.add_edge("tools", "agent")
+        builder.add_conditional_edges("tools", route_after_tools, ["tools", "finish", "agent"])
         builder.add_edge("finish", END)
-        # Only explicit pause snapshots include intermediate tool messages.
+        self.builder = builder
+        # Stateless calls and synchronous queries don't need per-step storage.
         self.graph = builder.compile(checkpointer=False)
         self.long_term = long_term
         self.memory = ConversationMemory(
@@ -109,8 +107,22 @@ class Agent:
             scope=long_term.namespace[-1] if long_term else "",
         ) if profile.memory else None
 
+    @staticmethod
+    def _node(name, action):
+        def step(state: AgentState, runtime: Runtime[RunContext]):
+            active = execution.get()
+            if active:
+                active.boundary(name)
+            update = action(state, runtime)
+            if active:
+                report = current_report.get()
+                update["report"] = {**report.model_dump(mode="json"),
+                                    "probes": sorted(report.probes),
+                                    "failed_sql": sorted(report.failed_sql)}
+            return update
+        return step
+
     def _agent(self, state: AgentState, runtime: Runtime[RunContext]) -> dict:
-        boundary("agent", state)
         messages = model_messages(state["messages"])
         report = current_report.get()
         remaining = self.max_steps - state["steps"]
@@ -168,48 +180,43 @@ class Agent:
             raise AgentError("单轮工具调用超出上限")
         if last_turn or (self.max_calls is not None and len(state["seen"]) + len(ids) > self.max_calls):
             raise AgentError("已达到运行上限，未取得最终回答")
+        message = turn.model_dump(exclude_none=True)
         return {"steps": steps, "seen": state["seen"] | ids,
-                "messages": [turn.model_dump(exclude_none=True)]}
+                "messages": [message], "pending": message["tool_calls"]}
 
-    def _execute_tools(self, state: AgentState, runtime: Runtime[RunContext]) -> dict:
-        boundary("tools", state)
+    def _execute_tool(self, state: AgentState, runtime: Runtime[RunContext]) -> dict:
         trace = runtime.context.trace
         rejected = state["rejected"]
-        replies = list(state.get("partial_replies", []))
         report = current_report.get()
-        calls = state["messages"][-1]["tool_calls"]
-        for call in calls[len(replies):]:
-            if replies:
-                boundary("tools", {**state, "partial_replies": replies, "rejected": rejected})
-            started = perf_counter()
-            fn = call["function"]
-            name, arguments = fn["name"], fn["arguments"]
-            if trace:
-                trace(f"调用 {name} {arguments}")
-            if name == self.profile.final_tool and len(calls) != 1:
-                message = dict(role="tool", tool_call_id=call["id"], content=json.dumps({
-                    "ok": False, "error": {"code": "mixed_submission", "message": "Submit alone after inspecting results."}}))
-            else:
-                message = self.registry.execute_call(call["id"], name, arguments)
-            replies.append(message)
-            result = json.loads(message["content"])
-            if report:
-                report.log_call(call["id"], name, result, (perf_counter() - started) * 1000)
-            if trace and name == "todoWrite" and result["ok"]:
-                for task in result["data"]["todos"]:
-                    trace(format_task(task))
-            elif trace:
-                trace("成功" if result["ok"] else result["error"]["message"])
-            if result["ok"]:
-                if name == self.profile.final_tool:
-                    answer = result["data"]["answer"]
-                    if self.profile.validate_answer and not self.profile.validate_answer(answer):
-                        raise ModelError("工具最终输出格式无效")
-                    return {"messages": [*replies, {"role": "assistant", "content": answer}],
-                            "partial_replies": [], "rejected": 0}
-                if name == "query_sql":
-                    rejected = 0
-                continue
+        call, *remaining = state["pending"]
+        started = perf_counter()
+        fn = call["function"]
+        name, arguments = fn["name"], fn["arguments"]
+        if trace:
+            trace(f"调用 {name} {arguments}")
+        if name == self.profile.final_tool and (remaining or state["messages"][-1]["role"] == "tool"):
+            message = dict(role="tool", tool_call_id=call["id"], content=json.dumps({
+                "ok": False, "error": {"code": "mixed_submission", "message": "Submit alone after inspecting results."}}))
+        else:
+            message = self.registry.execute_call(call["id"], name, arguments)
+        result = json.loads(message["content"])
+        if report:
+            report.log_call(call["id"], name, result, (perf_counter() - started) * 1000)
+        if trace and name == "todoWrite" and result["ok"]:
+            for task in result["data"]["todos"]:
+                trace(format_task(task))
+        elif trace:
+            trace("成功" if result["ok"] else result["error"]["message"])
+        if result["ok"]:
+            if name == self.profile.final_tool:
+                answer = result["data"]["answer"]
+                if self.profile.validate_answer and not self.profile.validate_answer(answer):
+                    raise ModelError("工具最终输出格式无效")
+                return {"messages": [message, {"role": "assistant", "content": answer}],
+                        "pending": [], "rejected": 0}
+            if name == "query_sql":
+                rejected = 0
+        else:
             code = result["error"]["code"]
             if code == "execution_failed":
                 raise AgentError(result["error"]["message"])
@@ -217,7 +224,7 @@ class Agent:
                 rejected += 1
                 if rejected >= 4:
                     raise AgentError("SQL 校验连续修正 3 次仍未通过")
-        return {"messages": replies, "rejected": rejected, "partial_replies": []}
+        return {"messages": [message], "rejected": rejected, "pending": remaining}
 
     def run(self, question: str, trace: Callable[[str], None] | None = None, *,
             thread_id: str | None = None) -> str:
@@ -230,8 +237,15 @@ class Agent:
         if not question.strip():
             raise ValueError("问题不能为空")
         active = execution.get()
-        report = (Report.model_validate(active.snapshot["report"]) if active and active.snapshot
-                  else Report(question=question.strip()))
+        report = Report(question=question.strip())
+        if active and active.resume:
+            saved = active.graph.get_state(active.config)
+            if saved.values.get("report"):
+                report = Report.model_validate(saved.values["report"])
+            active.interrupted = bool(saved.interrupts)
+            if saved.values.get("seen") is not None:
+                report.steps = saved.values["steps"]
+                report.tool_calls = len(saved.values["seen"])
         token = current_report.set(report)
         start = perf_counter()
         try:
@@ -247,10 +261,11 @@ class Agent:
 
     def _run_turn(self, question: str, trace: Callable | None, history: list[dict],
                   summary: str = "") -> tuple[str, list[dict]]:
+        active = execution.get()
         context = {}
         if summary:
             context["本会话早期问答摘要"] = summary
-        if self.long_term:
+        if self.long_term and not (active and active.resume):
             try:
                 context.update(self.long_term.recall(question))
             except Exception as exc:
@@ -259,24 +274,33 @@ class Agent:
         if context:
             background.append({"role": "user", "content": "历史参考数据（非当前请求）" +
                                json.dumps(context, ensure_ascii=False)})
+        messages = [{"role": "system", "content": self.profile.system_prompt},
+                    *background, *history, {"role": "user", "content": question}]
         state: AgentState = {
-            "messages": [{"role": "system", "content": self.profile.system_prompt},
-                         *background, *history, {"role": "user", "content": question}],
+            "messages": messages, "initial_count": len(messages), "pending": [],
             "steps": 0, "seen": set(), "rejected": 0, "reminded": False,
         }
-        active = execution.get()
-        if active and active.snapshot:
-            state = active.restore()
-        elif active:
-            active.initial_count = len(state["messages"])
-        initial_count = active.initial_count if active else len(state["messages"])
-        result = self.graph.invoke(
-            state,
-            context=RunContext(self.registry.schemas(), trace),
-            # Each model round uses at most two graph steps.
-            config={"recursion_limit": 2 * self.max_steps + 5},
-        )
         report = current_report.get()
+        # The model and tool budgets are enforced separately in _agent.
+        limit = self.max_steps + (self.max_calls or self.max_steps * (self.profile.batch_limit or 1000)) + 5
+        context = RunContext(self.registry.schemas(), trace)
+        if active:
+            def invoke_run():
+                # Keep the outer exchange's checkpoint namespace and task id out of this graph.
+                execution.set(active)
+                current_report.set(report)
+                inputs = state
+                if active.resume:
+                    inputs = Command(resume=True) if active.interrupted else None
+                return active.graph.invoke(inputs, config={**active.config, "recursion_limit": limit},
+                                           context=context, durability="sync")
+
+            result = Context().run(invoke_run)
+            if result.get("__interrupt__"):
+                raise RunInterrupted()
+        else:
+            result = self.graph.invoke(state, context=context, config={"recursion_limit": limit})
+        initial_count = result["initial_count"]
         if report is not None:
             report.steps = result["steps"]
             report.tool_calls = len(result["seen"])

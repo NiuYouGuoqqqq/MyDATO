@@ -9,6 +9,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
+from .execution import execution
 from .summary import roll_summary
 
 
@@ -18,6 +19,7 @@ class Conversation(TypedDict, total=False):
     answer: str
     summary: str
     tasks: list[dict]
+    completed_run: str | None
 
 
 @dataclass(frozen=True)
@@ -57,7 +59,8 @@ class ConversationMemory:
                                    {"role": "assistant", "content": answer}]
             retained = recent_history(completed, max_turns, max_chars)
             evicted = completed[:len(completed) - len(retained)]
-            return {"history": retained, "answer": answer, "tasks": tasks,
+            active = execution.get()
+            return {"completed_run": active.run_id if active else None, "history": retained, "answer": answer, "tasks": tasks,
                     "summary": roll_summary(summary, evicted)}
 
         builder = StateGraph(Conversation, context_schema=Request)
@@ -77,6 +80,12 @@ class ConversationMemory:
     def run(self, thread_id: str, question: str, trace: Callable | None) -> str:
         config = {"configurable": {"thread_id": self._key(thread_id)}}
         with self._lock(thread_id):
+            active = execution.get()
+            if active and active.resume:
+                # The worker can die between committing the exchange and publishing done.
+                saved = self.graph.get_state(config).values
+                if saved.get("completed_run") == active.run_id:
+                    return saved["answer"]
             result = self.graph.invoke({"question": question}, config=config,
                                        context=Request(trace), durability="exit")
             return result["answer"]

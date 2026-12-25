@@ -148,7 +148,7 @@ def create_app(agent: Agent | None = None, token: str | None = None, *, redis_cl
             while True:
                 batches = await asyncio.to_thread(runs.read, rid, cursor)
                 if not batches:
-                    status = await asyncio.to_thread(runs.r.hget, runs.key(rid), "status")
+                    status = (await asyncio.to_thread(runs.info, rid))["status"]
                     if status not in ("running", "stopping"):
                         # An event may have committed between XREAD timeout and HGET.
                         pending = await asyncio.to_thread(runs.r.xrange, runs.key(rid) + ":events",

@@ -12,15 +12,17 @@
 flowchart LR
     START --> agent
     agent -->|选择 todoWrite、查询或分析工具| tools
-    tools -->|返回工具结果| agent
+    tools -->|还有待执行调用| tools
+    tools -->|本批已完成| agent
     tools -->|BIRD 单独提交 SQL 成功| finish
     agent -->|清单未完成时提醒一次| agent
     agent -->|回答或澄清| finish --> END
 ```
 
 - 业务问答的每轮请求使用同一份系统指令。Agent 根据问题和工具结果决定下一步。finish 是输出前的暂停检查点。
-- AgentState 保存消息、模型轮数、已用调用 ID、SQL 拒绝次数和批次内已返回的工具结果。Report 保存本轮任务清单和证据，暂停时两者一起保存。
-- 可在 `_agent` 和 `_execute_tools` 设置断点，或用 `agent.graph.get_graph().draw_mermaid()` 查看图。
+- 每次进入 tools 只执行一次调用。AgentState 保存消息、待执行调用、模型轮数、已用调用 ID 和 SQL 拒绝次数。后台任务还会把 Report 中的任务清单、证据、探查预算及失败 SQL 写入状态。
+- 后台任务以 run_id 作为内层图的 thread_id，使用同步检查点。节点入口检测到暂停请求时调用 `interrupt()`，恢复时用 `Command(resume=True)` 重入该节点。外层会话图仍只提交完整问答。
+- 可在 `_agent` 和 `_execute_tool` 设置断点，或用 `agent.graph.get_graph().draw_mermaid()` 查看图。
 
 [主循环](../src/data_agent/agent/runtime.py) 在 API、命令行和业务评测中默认每次提问最多调用模型 100 轮。前 99 轮可请求多个工具，顺序执行，默认不设工具总次数上限。第 98、99 轮提醒收尾，第 100 轮关闭工具，仅根据已有证据回答。可用 max_steps 和 max_calls 显式缩小预算，达到显式调用上限时整批拒绝。BIRD 沿用相同的默认轮数。
 

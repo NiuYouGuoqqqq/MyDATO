@@ -57,7 +57,9 @@ def test_two_nodes(real):
         release.set()
         paused = events(b.get(path + "/stream"))
         assert [e["event"] for e in paused] == ["start", "paused"]
-        assert b.app.state.runs.load(rid)["node"] == "tools"
+        state = b.app.state.runs.graph.get_state({"configurable": {"thread_id": rid}})
+        assert state.next == ("tools",)
+        assert state.interrupts[0].value == "tools"
         model.chat.side_effect = [Turn(content="orders")]
         assert b.post(path + "/resume").status_code == 200
         tail = events(a.get(path + "/stream", headers={"Last-Event-ID": paused[-1]["id"]}))
@@ -150,3 +152,80 @@ def test_http_disconnect_and_replay():
             waiting.set()
             server.should_exit = True
             thread.join(5)
+
+
+def test_resume_orphaned_run_on_another_worker():
+    """Lose the first worker after one tool checkpoint, without calling /stop."""
+    from data_agent.agent.execution import Execution, execution
+    from data_agent.api.runs import Runs
+    from data_agent.query.executor import QueryResult
+
+    shared = FakeRedis(decode_responses=True)
+    executor = Mock(return_value=QueryResult(columns=["id"], rows=[dict(id=7)]))
+    model = Mock()
+    model.chat.side_effect = [
+        Turn(tool_calls=[
+            ToolCall(id="first", function=Function(name="query_sql",
+                     arguments=json.dumps({"sql": "SELECT id FROM orders"}))),
+            ToolCall(id="next", function=Function(name="list_tables", arguments="{}"))]),
+        Turn(content="订单 [E1]"),
+    ]
+    first = Runs(Agent(model, build_registry(executor)), shared)
+    rid = uuid4().hex
+    shared.hset(first.key(rid), mapping=dict(thread_id="orders", question="订单", status="running"))
+
+    def check():
+        if executor.called:
+            raise RuntimeError("worker lost")
+        return False
+
+    token = execution.set(Execution(check, first.graph, rid))
+    try:
+        with pytest.raises(RuntimeError, match="worker lost"):
+            first.agent.run_report("订单", thread_id="orders")
+    finally:
+        execution.reset(token)
+
+    app = create_app(Agent(model, build_registry(executor)), "test", redis_client=shared)
+    with TestClient(app, headers={"Authorization": "Bearer test"}) as client:
+        path = "/agent/runs/" + rid
+        assert client.get(path).json()["status"] == "interrupted"
+        assert client.post(path + "/resume").status_code == 200
+        tail = events(client.get(path + "/stream"))
+        assert tail[-2]["event"] == "report"
+        report = json.loads(tail[-2]["data"])
+        assert report["evidence"]["E1"]["data"]["rows"] == [{"id": 7}]
+        assert [item["call_id"] for item in report["trace"]] == ["first", "next"]
+        assert executor.call_count == 1
+        assert model.chat.call_count == 2
+        assert app.state.runs.saver.get_tuple({"configurable": {"thread_id": rid}}) is None
+
+
+def test_repeated_interrupts_and_completed_turn_recovery():
+    from data_agent.agent.execution import Execution, RunInterrupted, execution
+    from data_agent.api.runs import Runs
+
+    model = Mock()
+    model.chat.return_value = Turn(content="完成")
+    agent = Agent(model, build_registry())
+    runs = Runs(agent, FakeRedis(decode_responses=True))
+    rid = uuid4().hex
+
+    def run(stop, resume):
+        token = execution.set(Execution(lambda: stop, runs.graph, rid, resume))
+        try:
+            return agent.run_report("你好", thread_id="t")
+        finally:
+            execution.reset(token)
+
+    with pytest.raises(RunInterrupted):
+        run(True, False)
+    assert not model.chat.called
+    with pytest.raises(RunInterrupted):
+        run(True, True)
+    assert not model.chat.called
+    assert run(False, True).answer == "完成"
+    # The conversation was committed, but the worker did not emit done.
+    assert run(False, True).answer == "完成"
+    assert len(agent.memory.history("t")) == 2
+    assert model.chat.call_count == 1

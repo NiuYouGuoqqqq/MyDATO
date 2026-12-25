@@ -10,27 +10,36 @@ from uuid import uuid4
 from fastapi import HTTPException
 from redis.exceptions import LockError, WatchError
 
+from data_agent.agent.run_saver import RunSaver
+
 TTL = 86400
 LEASE = 60
 
 
 class Runs:
     def __init__(self, agent, redis, db=None):
-        self.agent, self.r, self.db = agent, redis, db
+        self.agent, self.r = agent, redis
         self.prefix = "dataagent:" + agent.memory.scope + ":"
+        self.saver = RunSaver(redis, self.prefix + "checkpoint:", db, TTL)
+        self.graph = agent.builder.compile(checkpointer=self.saver)
 
     def key(self, rid):
         return self.prefix + "run:" + rid
+
+    def session_key(self, thread):
+        return self.prefix + "thread:" + sha256(thread.encode()).hexdigest()
 
     def info(self, rid):
         data = self.r.hgetall(self.key(rid))
         if not data:
             raise HTTPException(404, "任务不存在或已过期")
+        if data["status"] in ("running", "stopping") and not self.r.exists(self.session_key(data["thread_id"])):
+            data["status"] = "interrupted"
         return data
 
     @contextmanager
     def session(self, thread, rid=None):
-        key = self.prefix + "thread:" + sha256(thread.encode()).hexdigest()
+        key = self.session_key(thread)
         lock = self.r.lock(key, timeout=LEASE, thread_local=False)
         if not lock.acquire(blocking=True, blocking_timeout=0.15):
             raise HTTPException(409, "会话正在执行")
@@ -65,7 +74,7 @@ class Runs:
         try:
             owner = self.r.get(key + ":paused")
             if owner and owner != rid:
-                raise HTTPException(409, "请先恢复已暂停的任务")
+                raise HTTPException(409, "请先恢复上一次中断的任务")
             watcher.start()
             yield check, key + ":paused"
         finally:
@@ -75,9 +84,11 @@ class Runs:
             except LockError:
                 logging.warning("Expired session lock")
 
-    def emit(self, rid, name, data, status=None):
+    def emit(self, rid, name, data, status=None, *, release=None):
         key = self.key(rid)
         with self.r.pipeline() as p:
+            if release:
+                p.delete(release)
             if status:
                 p.hset(key, "status", status)
             p.xadd(key + ":events", {"event": name, "data": json.dumps(data, ensure_ascii=False)})
@@ -113,25 +124,32 @@ class Runs:
         lease = self.session(thread, rid)
         check, paused = lease.__enter__()
         try:
-            snapshot = None
             if resume:
-                if self.info(rid)["status"] != "paused":
-                    raise HTTPException(409, "任务未暂停")
-                snapshot = self.load(rid)
+                status = self.info(rid)["status"]
+                if status not in ("paused", "running", "stopping"):
+                    raise HTTPException(409, "任务不可恢复")
+                if not self.saver.get_tuple({"configurable": {"thread_id": rid}}):
+                    # A worker can disappear before the first checkpoint is committed.
+                    self.emit(rid, "error", {"message": "执行检查点不可用，请重新提交问题"})
+                    self.emit(rid, "done", {}, "failed", release=paused)
+                    raise HTTPException(410, "执行检查点不存在、版本不兼容或已过期")
             self.r.hset(self.key(rid), mapping=dict(thread_id=thread, question=question, status="running"))
             self.emit(rid, "start", dict(run_id=rid, thread_id=thread, resumed=resume))
-            threading.Thread(target=self.worker, args=(rid, question, thread, snapshot, check, paused, lease),
+            self.r.set(paused, rid, ex=TTL)
+            threading.Thread(target=self.worker, args=(rid, question, thread, resume, check, paused, lease),
                              daemon=True).start()
         except BaseException:
+            if not resume and self.r.get(paused) == rid:
+                self.r.delete(paused)
             lease.__exit__(None, None, None)
             raise
         return {"run_id": rid, "thread_id": thread}
 
-    def worker(self, rid, question, thread, snapshot, check, paused, lease):
-        from data_agent.agent.execution import Execution, Paused, execution
+    def worker(self, rid, question, thread, resume, check, paused, lease):
+        from data_agent.agent.execution import Execution, RunInterrupted, execution
 
         start = time.monotonic()
-        token = execution.set(Execution(check, snapshot))
+        token = execution.set(Execution(check, self.graph, rid, resume))
         def trace(message):
             check()
             self.emit(rid, "progress", {"message": message})
@@ -141,61 +159,23 @@ class Runs:
                 check()
                 self.emit(rid, "report", report.model_dump(mode="json"))
                 status = "completed"
-            except Paused as exc:
+            except RunInterrupted:
                 check()
-                try:
-                    self.save(rid, exc.payload)
-                except Exception as error:
-                    logging.error("Snapshot write failed (%s)", type(error).__name__)
-                    self.emit(rid, "error", {"message": "快照写入失败，请检查记忆库表和权限"})
-                    self.r.delete(paused)
-                    self.emit(rid, "done", {}, "failed")
-                    return
                 self.r.set(paused, rid, ex=TTL)
                 self.emit(rid, "paused", {"run_id": rid}, "paused")
                 return
             except Exception as exc:
+                check()
                 logging.error("Run failed (%s)", type(exc).__name__)
                 self.emit(rid, "error", {"message": "执行失败，请检查模型或数据库配置"})
                 status = "failed"
-            if snapshot:
-                self.r.delete(paused)
-                try:
-                    self.remove(rid)
-                except Exception:
-                    logging.warning("Snapshot cleanup deferred until expiry")
-            self.emit(rid, "done", {"elapsed_ms": round((time.monotonic()-start)*1000)}, status)
+            check()
+            self.emit(rid, "done", {"elapsed_ms": round((time.monotonic()-start)*1000)}, status,
+                      release=paused)
+            try:
+                self.saver.delete_thread(rid)
+            except Exception:
+                logging.warning("Checkpoint cleanup deferred until expiry")
         finally:
             execution.reset(token)
             lease.__exit__(None, None, None)
-
-    def save(self, rid, payload):
-        data = json.dumps(payload, ensure_ascii=False)
-        if not self.db:
-            self.r.set(self.key(rid) + ":snapshot", data, ex=TTL)
-            return
-        with self.db.cursor() as cur:
-            cur.execute("DELETE FROM agent_run_snapshots WHERE expires_at <= UTC_TIMESTAMP()")
-            cur.execute("""INSERT INTO agent_run_snapshots VALUES (%s,%s,UTC_TIMESTAMP()+INTERVAL 1 DAY)
-                           ON DUPLICATE KEY UPDATE payload=%s,expires_at=UTC_TIMESTAMP()+INTERVAL 1 DAY""",
-                        (rid, data, data))
-
-    def load(self, rid):
-        if not self.db:
-            data = self.r.get(self.key(rid) + ":snapshot")
-        else:
-            with self.db.cursor() as cur:
-                cur.execute("""SELECT payload FROM agent_run_snapshots
-                               WHERE run_id=%s AND expires_at>UTC_TIMESTAMP()""", (rid,))
-                row = cur.fetchone()
-                data = row[0] if row else None
-        if not data:
-            raise HTTPException(410, "执行快照已过期")
-        return json.loads(data)
-
-    def remove(self, rid):
-        if not self.db:
-            self.r.delete(self.key(rid) + ":snapshot")
-        else:
-            with self.db.cursor() as cur:
-                cur.execute("DELETE FROM agent_run_snapshots WHERE run_id=%s", (rid,))

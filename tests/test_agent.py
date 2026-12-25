@@ -194,7 +194,8 @@ def test_historical_result_is_compact_and_preserves_ledger():
 
 
 def test_probes_and_pending_batch_survive_pause():
-    from data_agent.agent.execution import Execution, Paused, execution
+    from data_agent.agent.execution import Execution, RunInterrupted, execution
+    from langgraph.checkpoint.memory import InMemorySaver
 
     model = Mock()
     executor = Mock(return_value=QueryResult(columns=["candidate"], rows=[]))
@@ -203,15 +204,17 @@ def test_probes_and_pending_batch_survive_pause():
         Turn(tool_calls=[call(str(i), "probe_values", table_name="orders", column="status", keyword=word)
                          for i, word in enumerate(["a", "b", "c", "d"])]),
         Turn(content="请确认取值")]
-    token = execution.set(Execution(lambda: executor.call_count == 2, None))
+    saver = InMemorySaver()
+    control = Execution(lambda: executor.call_count == 2, agent.builder.compile(checkpointer=saver), "test")
+    token = execution.set(control)
     try:
-        with pytest.raises(Paused) as paused:
+        with pytest.raises(RunInterrupted):
             agent.run("查状态")
     finally:
         execution.reset(token)
-    snapshot = json.loads(json.dumps(paused.value.payload))
+    snapshot = control.graph.get_state(control.config).values
     assert len(snapshot["report"]["probes"]) == 2
-    token = execution.set(Execution(lambda: False, snapshot))
+    token = execution.set(Execution(lambda: False, agent.builder.compile(checkpointer=saver), "test", resume=True))
     try:
         report = agent.run_report("查状态")
     finally:
